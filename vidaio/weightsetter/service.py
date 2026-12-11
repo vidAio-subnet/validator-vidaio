@@ -132,7 +132,21 @@ from vidaio.audit import (
     merkle_root,
     sha256_hex,
 )
-from vidaio.chain.adapter import ChainAdapter, PendingWeightReveal, resolve_burn_uid
+from vidaio.chain.adapter import (
+    ChainAdapter,
+    PendingWeightReveal,
+    SetWeightsResult,
+    is_tempo_gate_message,
+    resolve_burn_uid,
+)
+from vidaio.chain.signing_guard import (
+    MAX_HEAD_FUTURE_SECONDS,
+    NO_WRITE_PREFIX,
+    NothingSigned,
+    POOL_REJECTION_PREFIX,
+    STALE_CHAIN_VIEW_PREFIX,
+    ChainViewStale,
+)
 from vidaio.chain.anchor_writer import anchor_writer_lock
 from vidaio.chain.factory import ChainConfig
 from vidaio.core import log_fields, section, with_timeout
@@ -318,7 +332,17 @@ class _Submission:
 
 
 def _is_tempo(message: str) -> bool:
-    return "tempo" in message.lower()
+    # The word, not the letters: the pool's "temporarily banned" is another answer.
+    return is_tempo_gate_message(message)
+
+
+#: `_chain_state_reason` values that mean the node's head is old or undated.
+_CHAIN_VIEW_HOLDS = frozenset({"chain_view_stale", "chain_view_unavailable"})
+
+
+def _is_stale_view_refusal(message: str) -> bool:
+    """Nothing was signed: the signer refused, or the write failed before signing."""
+    return message.startswith((STALE_CHAIN_VIEW_PREFIX, NO_WRITE_PREFIX))
 
 
 def _accepts_cutoff(callable_: Callable[..., Any]) -> bool:
@@ -384,6 +408,11 @@ class WeightSetter(BaseService):
         self.config = config
         chain_config = section(raw_config, "chain", ChainConfig)
         self._chain_mode = chain_config.mode
+        #: How old a finalized head may be and still prove anything: the same limit
+        #: the chain adapter's signer enforces.
+        self._max_finalized_head_age_seconds = float(
+            chain_config.max_finalized_head_age_seconds
+        )
         self.tokenomics = section(raw_config, "tokenomics", TokenomicsConfig)
         if config.publication_enabled and (store is None or ledger is None):
             raise ValueError(
@@ -427,6 +456,13 @@ class WeightSetter(BaseService):
 
         self._last_success_at: datetime | None = None
         self._last_refresh_at: float | None = None
+        #: Why the node's head cannot be acted on right now (a `_chain_state_reason`
+        #: value), or None. Set by `_observe_chain_view` on every refresh.
+        self._chain_view_hold: str | None = None
+        self._chain_view_hold_logged_at: float | None = None
+        #: Best head of the last chain view that passed its check. A floor for an
+        #: intent's attempt block (see `_attempt_block`).
+        self._verified_best_block: int | None = None
         self._age_anchor = self._clock()  # health/gauge anchor before the first success
 
         registry = self.health.registry
@@ -540,6 +576,32 @@ class WeightSetter(BaseService):
             "Fraction of observed peer validators whose on-chain vector matches"
             " ours at this epoch (observe-only health signal; 1.0 on an honest"
             " network where every peer validator reads the same finalized epoch)",
+            registry=registry,
+        )
+        self.metric_best_head_age = Gauge(
+            "weightsetter_chain_best_head_age_seconds",
+            "Age of the best head at the last chain-view check: local clock minus"
+            " the block's own timestamp",
+            registry=registry,
+        )
+        self.metric_finalized_head_age = Gauge(
+            "weightsetter_chain_finalized_head_age_seconds",
+            "Age of the finalized head at the last chain-view check: local clock"
+            " minus the block's own timestamp",
+            registry=registry,
+        )
+        self.metric_chain_endpoint_index = Gauge(
+            "weightsetter_chain_endpoint_index",
+            "Which configured chain endpoint the socket is on: 0 is chain.endpoint,"
+            " 1 and up the fallbacks in order, -1 one that is not in the list",
+            ["lane"],
+            registry=registry,
+        )
+        self.metric_stale_view_refusals = Counter(
+            "weightsetter_stale_chain_view_refusals_total",
+            "Chain writes the signer refused because the chain view was stale or"
+            " incoherent. NOTHING was signed or sent; the attempt is retried soon",
+            ["write"],
             registry=registry,
         )
         self.metric_last_success_age.set_function(self._last_success_age_seconds)
@@ -657,11 +719,12 @@ class WeightSetter(BaseService):
     def _next_attempt_delay(self, elapsed: float) -> float:
         """Full cadence, or the short stale-snapshot retry after a snapshot HOLD.
 
-        Only the shared-snapshot HOLD (authority unreachable / pointer behind the
-        chain) shortens the wait: nothing was written, so retrying soon is free and
-        catches the finalizer's publish minutes after an epoch close instead of one
-        full cadence later. Tamper REFUSEs, chain-state and commit-reveal HOLDs
-        keep the full cadence.
+        Two HOLDs shorten the wait, and in both nothing was written, so retrying
+        soon is free: the shared-snapshot HOLD (authority unreachable / pointer
+        behind the chain), which catches the finalizer's publish minutes after an
+        epoch close instead of one full cadence later; and a stale chain view,
+        which a reconnect usually cures. Tamper REFUSEs, the other chain-state
+        HOLDs and commit-reveal HOLDs keep the full cadence.
         """
         interval = self.config.attempt_interval_seconds
         if getattr(self, "_hold_retry_soon", False):
@@ -730,7 +793,104 @@ class WeightSetter(BaseService):
             )
             return False
         self._last_refresh_at = self._wall_clock()
+        self._observe_chain_view()
         return True
+
+    def _observe_chain_view(self) -> None:
+        """Ask the adapter how old the head it serves is, and remember the answer.
+
+        A refreshed snapshot says when THIS PROCESS last read; it does not say how
+        old the head it read is. An adapter that can date its heads
+        (`require_fresh_chain_view`) is asked on every refresh, with the limits its
+        signer enforces. A stale view holds every decision taken from it: nothing
+        is composed, signed or settled until a later check passes. An undated head
+        (the read failed) holds too: it cannot be shown to be recent.
+        """
+        probe = getattr(self._chain, "require_fresh_chain_view", None)
+        if not callable(probe):
+            self._chain_view_hold = None
+            return
+        try:
+            view = probe()
+        except ChainViewStale as exc:
+            self._record_chain_endpoints()
+            self._record_head_ages(exc.fields)
+            if self._enter_chain_view_hold("chain_view_stale"):
+                self.log.error(
+                    "the chain view is stale or incoherent — HOLDING: nothing is"
+                    " signed or settled from it; retrying on the short cadence",
+                    extra=log_fields(
+                        reason=exc.reason,
+                        error=str(exc),
+                        retry_in_seconds=self.config.stale_snapshot_retry_seconds,
+                        **exc.fields,
+                    ),
+                )
+            return
+        except Exception as exc:
+            if self._enter_chain_view_hold("chain_view_unavailable"):
+                self.log.error(
+                    "the chain head could not be dated — HOLDING: a view that cannot"
+                    " be shown to be recent is not acted on; retrying on the short"
+                    " cadence",
+                    extra=log_fields(
+                        error=f"{type(exc).__name__}: {exc}",
+                        retry_in_seconds=self.config.stale_snapshot_retry_seconds,
+                    ),
+                )
+            return
+        self._record_chain_endpoints()
+        fields = getattr(view, "as_fields", None)
+        ages = fields() if callable(fields) else {}
+        self._record_head_ages(ages)
+        best = ages.get("best_block")
+        if isinstance(best, int) and not isinstance(best, bool):
+            self._verified_best_block = best
+        if self._chain_view_hold is not None:
+            self.log.info(
+                "the chain view is current again; the hold is released",
+                extra=log_fields(previous_hold=self._chain_view_hold, **ages),
+            )
+        self._chain_view_hold = None
+        self._chain_view_hold_logged_at = None
+
+    def _enter_chain_view_hold(self, reason: str) -> bool:
+        """Record the hold; True when it should be logged (new, or a minute on).
+
+        One attempt checks the view several times (refresh, reconciliation, each
+        pending intent). The hold is loud once, then once a minute while it lasts.
+        """
+        now = self._monotonic_clock()
+        changed = self._chain_view_hold != reason
+        self._chain_view_hold = reason
+        last = self._chain_view_hold_logged_at
+        if changed or last is None or now - last >= 60.0:
+            self._chain_view_hold_logged_at = now
+            return True
+        return False
+
+    def _record_chain_endpoints(self) -> None:
+        """Set the endpoint gauge from the adapter's own account of its sockets."""
+        reader = getattr(self._chain, "endpoint_status", None)
+        if not callable(reader):
+            return
+        try:
+            status = reader()
+        except Exception:  # noqa: BLE001 - a gauge never fails a refresh
+            return
+        for lane, entry in dict(status or {}).items():
+            index = entry.get("index") if isinstance(entry, dict) else None
+            if isinstance(index, int) and not isinstance(index, bool):
+                self.metric_chain_endpoint_index.labels(lane=str(lane)).set(index)
+
+    def _record_head_ages(self, fields: dict[str, Any]) -> None:
+        for key, gauge in (
+            ("best_head_age_seconds", self.metric_best_head_age),
+            ("finalized_head_age_seconds", self.metric_finalized_head_age),
+        ):
+            value = fields.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                gauge.set(float(value))
 
     async def _refresh_chain_async(self) -> bool:
         """Run the synchronous SDK refresh off the service event loop.
@@ -761,8 +921,42 @@ class WeightSetter(BaseService):
                 return None
         return None
 
+    async def _attempt_block(self) -> int:
+        """The head an intent is recorded against: never below a verified head.
+
+        `current_block()` is the snapshot head, an unpinned read that a node behind
+        the chain may have answered. Everything dated against the attempt (did the
+        record move since? has the reveal bound passed?) is wrong by that lag if it
+        is used alone. The best head of the last chain view that passed its check
+        was read before this write, so it is a safe floor.
+        """
+        block = int(await asyncio.to_thread(self._chain.current_block))
+        if self._verified_best_block is not None:
+            block = max(block, self._verified_best_block)
+        return block
+
+    def _weight_proof_is_stale(self, proof_time: Any) -> bool:
+        """A dated read whose finalized block is old: too old to deny anything.
+
+        Only a read that carries its own date can be judged; an undated one is
+        handled as before. The limit is the signer's finalized-head limit.
+        """
+        if not isinstance(proof_time, datetime) or proof_time.tzinfo is None:
+            return False
+        now = self._clock()
+        if now.tzinfo is None or now.tzinfo.utcoffset(now) is None:
+            now = now.replace(tzinfo=timezone.utc)
+        age = (now - proof_time).total_seconds()
+        return not (
+            -MAX_HEAD_FUTURE_SECONDS <= age <= self._max_finalized_head_age_seconds
+        )
+
     def _chain_state_reason(self) -> str | None:
         """None when the snapshot may be composed over; else a structured reason."""
+        if self._chain_view_hold is not None:
+            # Independent of the snapshot-age gate below (which can be disabled):
+            # the node's own head is old, whatever this process last read.
+            return self._chain_view_hold
         max_age = self.config.max_chain_snapshot_age_seconds
         if max_age <= 0:
             return None
@@ -903,7 +1097,10 @@ class WeightSetter(BaseService):
                        and been overwritten), or an identical-twin ambiguity.
 
         Known CR intents HOLD on empty/old storage even after a commit disappears:
-        finality lag or a delayed reveal is not evidence of rejection, at any age.
+        finality lag or a delayed reveal is not evidence of rejection. The hold has
+        one end (`_reveal_never_landed`): a dated proof, read at a recent finalized
+        block far enough past the attempt, that the record still predates it.
+        Without that proof the intent is held at any age.
         ALWAYS refreshes first: the question is about the state AFTER our write.
         """
         known_reveal = (
@@ -966,6 +1163,8 @@ class WeightSetter(BaseService):
                 int(uid): float(w) for uid, w in dict(report.weights or {}).items()
             }
             set_block = None if report.block is None else int(report.block)
+            proof_block = getattr(report, "finalized_block", None)
+            proof_time = getattr(report, "finalized_time", None)
         except Exception as exc:
             if known_reveal and isinstance(exc, PendingWeightReveal):
                 self._log_reveal_wait_once(intent_id, str(exc))
@@ -987,6 +1186,17 @@ class WeightSetter(BaseService):
         if known_reveal and (
             not reported or set_block is None or set_block < attempt_block
         ):
+            if self._reveal_never_landed(
+                set_block=set_block,
+                attempt_block=attempt_block,
+                proof_block=proof_block,
+                proof_time=proof_time,
+            ):
+                return _ChainEvidence(
+                    ChainConfirmation.DENIED,
+                    set_block=set_block,
+                    detail="commit_reveal_never_landed",
+                )
             return _ChainEvidence(
                 ChainConfirmation.UNKNOWN,
                 set_block=set_block,
@@ -997,6 +1207,19 @@ class WeightSetter(BaseService):
             # block surfaces. Corroboration only — it can place the vector in
             # time, never confirm one on its own.
             set_block = await asyncio.to_thread(self._reported_set_block, hotkey)
+        if (
+            set_block is not None
+            and set_block < attempt_block
+            and self._weight_proof_is_stale(proof_time)
+        ):
+            # "The record predates the attempt" is a denial, and this read says it
+            # from an old finalized block: a node behind the chain shows exactly
+            # that for a write that has since landed. Not evidence either way.
+            return _ChainEvidence(
+                ChainConfirmation.UNKNOWN,
+                set_block=set_block,
+                detail="weight_proof_stale",
+            )
         if intents.weights_match(reported, vector):
             if set_block is not None and set_block < attempt_block:
                 # Our own vector IS on chain — but it was recorded before we even
@@ -1050,6 +1273,14 @@ class WeightSetter(BaseService):
         # have landed and been overwritten by a later intent. We cannot show it
         # landed, so we may not publish it — and we cannot show it did not, so we
         # may not bury it either.
+        if known_reveal and self._reveal_never_applied(
+            set_block=set_block, proof_block=proof_block, proof_time=proof_time
+        ):
+            return _ChainEvidence(
+                ChainConfirmation.DENIED,
+                set_block=set_block,
+                detail="commit_reveal_never_applied",
+            )
         self.log.warning(
             "the chain holds a DIFFERENT weight vector than this intent's and"
             " cannot be shown to predate it — the intent stays UNKNOWN: it is"
@@ -1063,6 +1294,73 @@ class WeightSetter(BaseService):
             set_block=set_block,
             detail="different_vector_on_chain",
         )
+
+    def _reveal_never_landed(
+        self,
+        *,
+        set_block: int | None,
+        attempt_block: int,
+        proof_block: Any,
+        proof_time: Any,
+    ) -> bool:
+        """Is this the bounded end of a commit-reveal hold? True only on full proof.
+
+        The read behind this call already showed, at ONE finalized hash, that the
+        hotkey is still registered and has no commit awaiting reveal (either would
+        have raised). What is left to show is that our commit never landed rather
+        than that its reveal is late:
+
+        - the chain's weight record is dated and older than the attempt, so
+          `LastUpdate` moved neither at commit nor at reveal;
+        - the read names the finalized block it was taken at, and that block is at
+          least `reveal_expiry_blocks` past the attempt: longer than the signed
+          extrinsic could live plus the longest reveal delay;
+        - that block's own timestamp is recent, so the proof is the chain now, not
+          an old state served by a node that is behind.
+
+        Anything missing or malformed keeps the hold: an abandoned intent is never
+        published, so this may only follow positive evidence.
+        """
+        if set_block is None or set_block >= attempt_block:
+            return False
+        if isinstance(proof_block, bool) or not isinstance(proof_block, int):
+            return False
+        if proof_block - attempt_block < self.config.reveal_expiry_blocks:
+            return False
+        if not isinstance(proof_time, datetime) or proof_time.tzinfo is None:
+            return False
+        now = self._clock()
+        if now.tzinfo is None or now.tzinfo.utcoffset(now) is None:
+            now = now.replace(tzinfo=timezone.utc)
+        age = (now - proof_time).total_seconds()
+        return -MAX_HEAD_FUTURE_SECONDS <= age <= self._max_finalized_head_age_seconds
+
+    def _reveal_never_applied(
+        self, *, set_block: int | None, proof_block: Any, proof_time: Any
+    ) -> bool:
+        """The second bounded end of a commit-reveal hold: the commit landed
+        (`LastUpdate` moved at or after the attempt) but its vector never became
+        the chain's.
+
+        The read behind this call showed, at one finalized hash, no commit
+        awaiting reveal and a vector that is not ours. That is only final when
+        the read is dated, its finalized block is at least `reveal_expiry_blocks`
+        past the record's own `LastUpdate` (so no reveal of ours is still to
+        come), and that block's timestamp is recent. For example a target uid was
+        recycled between commit and reveal, or another writer on this hotkey
+        replaced the commit. While this intent is pending no later intent of this
+        process can have written, so the vector on chain is not a newer one of
+        ours.
+        """
+        if set_block is None:
+            return False
+        if isinstance(proof_block, bool) or not isinstance(proof_block, int):
+            return False
+        if proof_block - set_block < self.config.reveal_expiry_blocks:
+            return False
+        if not isinstance(proof_time, datetime) or proof_time.tzinfo is None:
+            return False
+        return not self._weight_proof_is_stale(proof_time)
 
     async def attempt_once(self) -> bool:
         """One full attempt: compose, submit, publish. True on a chain-accepted set."""
@@ -1079,6 +1377,10 @@ class WeightSetter(BaseService):
         reason = self._chain_state_reason()
         if reason is not None:
             self.metric_chain_state_skips.labels(reason=reason).inc()
+            if reason in _CHAIN_VIEW_HOLDS:
+                # Nothing was written and a reconnect usually cures it: do not wait
+                # a full cadence to look again.
+                self._hold_retry_soon = True
             self.log.warning(
                 "chain state is not usable — SKIPPING this attempt; no weight vector"
                 " will be submitted (an empty/partial vector is never a valid set)",
@@ -1303,7 +1605,7 @@ class WeightSetter(BaseService):
 
         # review #10: the intent is durable BEFORE the non-idempotent chain write,
         # so a lost response or a crash never leaves an unexplainable vector.
-        attempt_block = await asyncio.to_thread(self._chain.current_block)
+        attempt_block = await self._attempt_block()
         intent_id = intents.record_intent(
             self._conn,
             created_at=self._iso_now(),
@@ -1945,6 +2247,20 @@ class WeightSetter(BaseService):
                 outcome = await self._chain.set_weights(
                     vector, version_key=cfg.version_key, hotkeys=hotkeys
                 )
+            except ChainViewStale as exc:
+                # A typed signer refusal is an OSError, but it is the opposite of
+                # an ambiguous attempt: nothing was signed, so nothing can have
+                # landed. Handle it as the adapter's own no-write result.
+                prefix = (
+                    NO_WRITE_PREFIX
+                    if isinstance(exc, NothingSigned)
+                    else STALE_CHAIN_VIEW_PREFIX
+                )
+                outcome = SetWeightsResult(
+                    success=False,
+                    block=attempt_block,
+                    message=f"{prefix} {exc}",
+                )
             except (TimeoutError, OSError) as exc:
                 ambiguous = True
                 self.log.warning(
@@ -1984,7 +2300,13 @@ class WeightSetter(BaseService):
                     resolution="chain_accepted",
                     submitted=dict(outcome.submitted) or None,
                 )
-            if _is_tempo(outcome.message):
+            stale_view = _is_stale_view_refusal(outcome.message)
+            if stale_view:
+                # Nothing was written. Look again soon: by then the adapter has
+                # reconnected and may be reading a current node.
+                self._hold_retry_soon = True
+                self.metric_stale_view_refusals.labels(write="set_weights").inc()
+            if not stale_view and _is_tempo(outcome.message):
                 if ambiguous:
                     # The chain already holds a write from this window and our own
                     # ambiguous attempt is the only candidate we know of — but a
@@ -2075,7 +2397,39 @@ class WeightSetter(BaseService):
                     ambiguous=True,
                     confirmation=evidence.verdict,
                 )
+            if stale_view:
+                # The ONLY write of this attempt was refused before signing, so the
+                # intent is settled here as a definite no-write. It must not stay
+                # pending: a pending row for a write that was never made is what
+                # later reads as an unrevealed commitment and holds every attempt.
+                self.log.error(
+                    "set_weights was refused because the chain view is stale or"
+                    " incoherent — NOTHING was signed or sent; retrying on the"
+                    " short cadence",
+                    extra=log_fields(
+                        attempt_block=attempt_block,
+                        message=outcome.message,
+                        retry_in_seconds=self.config.stale_snapshot_retry_seconds,
+                    ),
+                )
+                return _Submission(
+                    success=False,
+                    block=outcome.block,
+                    resolution=(
+                        "no_write_before_signing"
+                        if outcome.message.startswith(NO_WRITE_PREFIX)
+                        else "stale_chain_view"
+                    ),
+                    message=outcome.message,
+                    confirmation=ChainConfirmation.DENIED,
+                )
             self.metric_chain_failures.inc()
+            if outcome.message.startswith(POOL_REJECTION_PREFIX):
+                # A definite rejection, but one that depends on which node judged
+                # the extrinsic (stale nonce, bad proof, ancient era, a competing
+                # pool entry). The adapter has reconnected; try again soon rather
+                # than a full cadence later.
+                self._hold_retry_soon = True
             self.log.warning(
                 "chain rejected set_weights",
                 extra=log_fields(block=outcome.block, message=outcome.message),
@@ -2532,6 +2886,8 @@ class WeightSetter(BaseService):
                 )
         except (CommitmentCapacityError, TimeoutError, OSError) as exc:
             self.metric_chain_failures.inc()
+            if isinstance(exc, ChainViewStale):
+                self.metric_stale_view_refusals.labels(write="anchor_commitment").inc()
             self.log.error(
                 "publication anchor failed — commitment stays pending_chain;"
                 " retry uses the bounded publication backoff",
@@ -2617,7 +2973,9 @@ class WeightSetter(BaseService):
             at any age: a vector that may be live on chain must stay publishable,
             and an abandoned intent is never published;
           * DENIED    -> only after `abandon_denied_intent_after_seconds` is it
-            settled as abandoned, logged CRITICAL with the evidence.
+            settled as abandoned, logged CRITICAL with the evidence. A known
+            commit-reveal intent reaches DENIED only through the bounded proof in
+            `_reveal_never_landed`, and is settled as `commit_reveal_never_landed`.
 
           This is the ONLY place an intent can be buried after a write that might
           have landed, and it takes a positive denial plus the age bound to do it
@@ -2806,13 +3164,22 @@ class WeightSetter(BaseService):
                     evidence=evidence.detail,
                 ),
             )
+            # A commit-reveal intent whose commit provably never landed keeps its
+            # own name in the ledger and the metric: it is the bounded end of a
+            # reveal hold, not a crash recovery.
+            resolution = (
+                evidence.detail
+                if evidence.detail
+                in {"commit_reveal_never_landed", "commit_reveal_never_applied"}
+                else "chain_denied_after_crash"
+            )
             intents.mark_abandoned(
                 self._conn,
                 intent_id,
                 at=self._iso_now(),
-                resolution="chain_denied_after_crash",
+                resolution=resolution,
             )
-            self.metric_abandoned.labels(resolution="chain_denied_after_crash").inc()
+            self.metric_abandoned.labels(resolution=resolution).inc()
             settled += 1
         if pending_reveals_only:
             self._sync_pending_intents_metric()

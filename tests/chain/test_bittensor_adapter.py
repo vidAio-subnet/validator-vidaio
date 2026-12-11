@@ -11,7 +11,9 @@ awareness, freshness, hotkey->uid reconciliation, and the reconnect discipline.
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
+from collections import deque
 import threading
 import types
 from datetime import datetime, timezone
@@ -33,9 +35,11 @@ from vidaio.chain import (
     make_read_only_chain_adapter,
     quantize_u16,
 )
+from vidaio.chain.adapter import is_tempo_gate_message
 from vidaio.chain.bittensor_adapter import (
     AuthorityAnchorConfirmationPending,
     AuthorityAnchorExpiredAbsent,
+    AuthorityAnchorRejected,
     ChainReadTimeout,
     EpochScheduleView,
     MetagraphView,
@@ -43,8 +47,20 @@ from vidaio.chain.bittensor_adapter import (
     U16_MAX,
     _CommitmentUsageView,
     _RealSubtensorTransport,
+    _classify_pool_rejection,
     _hotkey_in_timelocked_commits,
+    _is_ambiguous_transport_error,
     _parse_chain_result,
+)
+from vidaio.chain.signing_guard import (
+    POOL_REJECTION_PREFIX,
+    STALE_CHAIN_VIEW_PREFIX,
+    ChainView,
+    ChainViewStale,
+    NO_WRITE_PREFIX,
+    NonceViewIncoherent,
+    NothingSigned,
+    install_signing_guards,
 )
 from vidaio.audit import NotConfiguredError
 from vidaio.tokenomics.quantize import max_normalize_u16
@@ -2599,6 +2615,16 @@ class FakeSubstrate:
     ):  # pragma: no cover - specialized capacity fakes implement this
         raise AssertionError(f"unexpected storage query {module}.{storage_function}")
 
+    # The signer and nonce reader the stale-view guard wraps: the startup contract
+    # requires these parameter names (specialized fakes implement the bodies).
+    def get_account_next_index(self, account_address):  # pragma: no cover
+        raise AssertionError("unexpected account_nextIndex read")
+
+    def create_signed_extrinsic(
+        self, call, keypair, era=None, nonce=None, tip=0, tip_asset_id=None, signature=None
+    ):  # pragma: no cover
+        raise AssertionError("unexpected signature")
+
     def query_map(
         self,
         module,
@@ -2841,6 +2867,133 @@ def test_sdk_caught_transport_error_stays_ambiguous_but_rejections_do_not():
     assert pool_rejection.transport_error is None
 
 
+async def test_view_dependent_pool_rejection_stays_definite_and_condemns_the_socket():
+    # The same three answers at the adapter: the dispatch error and the pool
+    # rejection are both definite (returned, never raised as ambiguous). Only the
+    # pool rejection depends on which node answered, so only it reconnects.
+    def adapter_answering(response):
+        transport = FakeTransport(
+            view=make_view(4), uid_map={"hk-0": 0}, set_result=response
+        )
+        replacement = FakeTransport(view=make_view(4), uid_map={"hk-0": 0})
+        adapter = BittensorChainAdapter(
+            BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1),
+            transport=transport,
+            connect_transport=lambda: replacement,
+        )
+        adapter.refresh()
+        return adapter, replacement
+
+    adapter, _ = adapter_answering(
+        FakeExtrinsicResponse(
+            False, "SettingWeightsTooFast", error={"name": "SettingWeightsTooFast"}
+        )
+    )
+    dispatch = await adapter.set_weights({1: 1.0}, version_key=0)
+    assert dispatch.success is False and "tempo" in dispatch.message
+    assert not dispatch.message.startswith(POOL_REJECTION_PREFIX)
+    assert adapter._condemned is False
+
+    adapter, replacement = adapter_answering(
+        FakeExtrinsicResponse(
+            False,
+            "Priority is too low",
+            error=RuntimeError("Priority is too low: (1 vs 1)"),
+        )
+    )
+    rejected = await adapter.set_weights({1: 1.0}, version_key=0)
+    assert rejected.success is False and rejected.pending_reveal is False
+    assert rejected.message == f"{POOL_REJECTION_PREFIX} priority_too_low: Priority is too low"
+    assert adapter._condemned is True
+    assert (await adapter.set_weights({1: 1.0}, version_key=0)).success is True
+    assert len(replacement.set_calls) == 1 and adapter._condemned is False
+
+    # The real transport raises what the SDK caught on a dead socket.
+    adapter, _ = adapter_answering(OSError("websocket closed after submit"))
+    with pytest.raises(OSError, match="set_weights transport failure"):
+        await adapter.set_weights({1: 1.0}, version_key=0)
+    assert adapter._condemned is True  # ambiguous: unchanged
+
+
+@pytest.mark.parametrize(
+    "message,kind",
+    [
+        ("Subtensor returned `SubstrateRequestException(Invalid Transaction)` error."
+         " This means: `Transaction is outdated`.", "stale_nonce"),
+        ("Subtensor returned: Transaction is stale", "stale_nonce"),
+        ("Invalid Transaction: Transaction has a bad signature", "bad_proof"),
+        ("Invalid Transaction: Transaction has an ancient birth block", "ancient_birth"),
+        ("Priority is too low: (5 vs 5)", "priority_too_low"),
+        ("Invalid Transaction: Inability to pay some fees", None),
+        ("Unregistered hotkey", None),
+    ],
+)
+async def test_pool_rejection_kinds_through_set_weights(message, kind):
+    transport = FakeTransport(
+        view=make_view(4), uid_map={"hk-0": 0}, set_result=(False, message)
+    )
+    adapter = make_adapter(transport)
+    adapter.refresh()
+    result = await adapter.set_weights({1: 1.0}, version_key=0)
+    assert result.success is False
+    if kind is None:
+        assert result.message == message and adapter._condemned is False
+    else:
+        assert result.message == f"{POOL_REJECTION_PREFIX} {kind}: {message}"
+        assert adapter._condemned is True
+    assert _classify_pool_rejection(message) == kind
+
+
+async def test_view_dependent_rejection_of_a_commitment_reconnects_the_anchor_lane():
+    main = FakeTransport(view=make_view(3), uid_map={"hk-0": 0})
+    outdated = FakeTransport(
+        view=make_view(3), uid_map={"hk-0": 0},
+        commit_result=(False, "Invalid Transaction: Transaction is outdated"),
+    )
+    fees = FakeTransport(
+        view=make_view(3), uid_map={"hk-0": 0},
+        commit_result=(False, "Invalid Transaction: Inability to pay some fees"),
+    )
+    transports = iter((outdated, fees))
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1),
+        transport=main,
+        connect_transport=lambda: next(transports),
+    )
+    with pytest.raises(OSError, match="Transaction is outdated"):
+        await adapter.anchor_commitment(b"anchor")
+    assert adapter._anchor_condemned is True
+    with pytest.raises(OSError, match="Inability to pay"):
+        await adapter.anchor_commitment(b"anchor")
+    assert adapter._anchor_condemned is False  # the node answered; nothing to cure
+    assert (outdated.commit_calls, fees.commit_calls) == (["anchor"], ["anchor"])
+
+
+@pytest.mark.parametrize(
+    "reason,condemned",
+    [("Invalid Transaction: Transaction is outdated", True),
+     ("Invalid Transaction: Inability to pay some fees", False)],
+)
+async def test_rejected_authority_send_is_raised_typed_and_never_repeated(reason, condemned):
+    class RejectingSend(AuthorityAnchorTransport):
+        def submit_authority_anchor(self, submission):
+            self.submissions.append(dict(submission))
+            raise AuthorityAnchorRejected(submission["extrinsic_hash"], 1010, reason)
+
+    rejecting = RejectingSend()
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1),
+        transport=FakeTransport(),
+        connect_transport=lambda: rejecting,
+    )
+    prepared = await adapter.prepare_authority_anchor(b"anchor")
+    with pytest.raises(AuthorityAnchorRejected) as rejected:
+        await adapter.submit_authority_anchor(prepared)
+    assert rejected.value.code == 1010 and rejected.value.reason == reason
+    assert rejecting.submissions == [prepared]
+    assert adapter._anchor_condemned is condemned
+
+
 class SubstrateRequestException(Exception):
     """Name-alike of async_substrate_interface's pool-error exception."""
 
@@ -2873,6 +3026,20 @@ def test_already_imported_is_a_replayed_submit_not_a_rejection():
         ).transport_error
         is wrapped
     )
+    # It is not a view-dependent rejection either: it is not a rejection at all.
+    assert _classify_pool_rejection("Transaction Already Imported") is None
+
+
+async def test_already_imported_at_the_adapter_is_ambiguous_and_condemns_for_readback():
+    # The real transport raises this answer (the test above); the fake does the same.
+    error = SubstrateRequestException("Transaction Already Imported")
+    transport = FakeTransport(view=make_view(4), uid_map={"hk-0": 0}, set_result=error)
+    adapter = make_adapter(transport)
+    adapter.refresh()
+    with pytest.raises(OSError, match="set_weights transport failure") as raised:
+        await adapter.set_weights({1: 1.0}, version_key=0)
+    assert raised.value.__cause__ is error
+    assert adapter._condemned is True  # the readback runs on a new socket
 
 
 def test_real_transport_raises_already_imported_so_the_caller_reads_back():
@@ -2960,6 +3127,8 @@ def test_real_transport_weight_proof_pins_all_storage_to_one_finalized_hash():
             self.queries.append(
                 (module, storage_function, list(params or []), block_hash)
             )
+            if (module, storage_function) == ("Timestamp", "Now"):
+                return ScaleValue(1_800_000_000_000)
             assert module == "SubtensorModule"
             if storage_function == "Uids":
                 return ScaleValue(0)
@@ -2974,7 +3143,13 @@ def test_real_transport_weight_proof_pins_all_storage_to_one_finalized_hash():
 
     report = transport.submitted_weights_at_finalized_head(1, "hk-0")
 
-    assert report == SubmittedWeights(weights={2: 65535.0, 3: 32768.0}, block=1199)
+    # The proof names the finalized block it was read at and that block's own time.
+    assert report == SubmittedWeights(
+        weights={2: 65535.0, 3: 32768.0},
+        block=1199,
+        finalized_block=1200,
+        finalized_time=datetime.fromtimestamp(1_800_000_000, tz=timezone.utc),
+    )
     assert [call["block_hash"] for call in substrate.timelocked_calls] == [
         "0xfinalized-proof"
     ]
@@ -2982,7 +3157,32 @@ def test_real_transport_weight_proof_pins_all_storage_to_one_finalized_hash():
         ("SubtensorModule", "Uids", [1, "hk-0"], "0xfinalized-proof"),
         ("SubtensorModule", "Weights", [1, 0], "0xfinalized-proof"),
         ("SubtensorModule", "LastUpdate", [1], "0xfinalized-proof"),
+        ("Timestamp", "Now", [], "0xfinalized-proof"),
     ]
+
+
+@pytest.mark.parametrize("answer", [None, 0, True, "1800000000000", OSError("read failed")])
+def test_undated_weight_proof_is_still_a_proof_but_carries_no_time(answer):
+    # The date only adds evidence. An unreadable or malformed timestamp must not
+    # fail the weight proof it belongs to; it just leaves the proof undated.
+    class UndatedStorage(FakeSubstrate):
+        def get_block_number(self, block_hash=None):
+            return 1200
+
+        def query(self, module, storage_function, params=None, block_hash=None):
+            if (module, storage_function) == ("Timestamp", "Now"):
+                if isinstance(answer, Exception):
+                    raise answer
+                return types.SimpleNamespace(value=answer)
+            return {"Uids": 0, "Weights": [(2, U16_MAX)], "LastUpdate": [1199]}[
+                storage_function
+            ]
+
+    transport = _real_transport_with(FakeSubtensor(commits=[]), substrate=UndatedStorage())
+    report = transport.submitted_weights_at_finalized_head(1, "hk-0")
+    assert report == SubmittedWeights(
+        weights={2: 65535.0}, block=1199, finalized_block=1200, finalized_time=None
+    )
 
 
 @pytest.mark.parametrize("old_weights", [[], [(7, U16_MAX)]])
@@ -3032,8 +3232,9 @@ def test_reveal_at_best_head_cannot_expose_old_finalized_weights_as_denial(old_w
     assert substrate.finalized_reads == 1
     assert [call["block_hash"] for call in substrate.timelocked_calls] == ["0xpending"]
     substrate.finality_caught_up = True
+    # This fake serves no timestamp: the proof names its block and stays undated.
     assert adapter.submitted_weights("hk-0") == SubmittedWeights(
-        weights={2: float(U16_MAX)}, block=1200
+        weights={2: float(U16_MAX)}, block=1200, finalized_block=1200
     )
     assert substrate.finalized_reads == 2
     assert [call["block_hash"] for call in substrate.timelocked_calls] == [
@@ -3041,7 +3242,7 @@ def test_reveal_at_best_head_cannot_expose_old_finalized_weights_as_denial(old_w
     ]
     assert substrate.queries == [
         ("Uids", "0xrevealed"), ("Weights", "0xrevealed"),
-        ("LastUpdate", "0xrevealed"),
+        ("LastUpdate", "0xrevealed"), ("Now", "0xrevealed"),
     ]
 
 
@@ -3062,15 +3263,19 @@ def test_changing_finalized_head_is_resolved_only_once_for_commit_and_vector_pro
 
         def query(self, module, storage_function, params=None, block_hash=None):
             self.query_hashes.append(block_hash)
-            return {"Uids": 0, "Weights": [(2, U16_MAX)], "LastUpdate": [99]}[
-                storage_function
-            ]
+            return {
+                "Uids": 0, "Weights": [(2, U16_MAX)], "LastUpdate": [99],
+                "Now": 1_800_000_000_000,
+            }[storage_function]
 
     substrate = AdvancingFinalityStorage()
     transport = _real_transport_with(FakeSubtensor(commits=[]), substrate=substrate)
-    assert transport.submitted_weights_at_finalized_head(1, "hk-0").block == 99
+    report = transport.submitted_weights_at_finalized_head(1, "hk-0")
+    assert (report.block, report.finalized_block) == (99, 100)
+    assert report.finalized_time == datetime.fromtimestamp(1_800_000_000, tz=timezone.utc)
     assert substrate.head_reads == 1
-    assert substrate.query_hashes == ["0xfinal-1"] * 3
+    # Uids, Weights, LastUpdate and the block's own timestamp: one finalized hash.
+    assert substrate.query_hashes == ["0xfinal-1"] * 4
     assert [call["block_hash"] for call in substrate.timelocked_calls] == ["0xfinal-1"]
 
 
@@ -3653,8 +3858,40 @@ def test_authority_prepare_signs_without_sending_and_decodes_actual_signed_era()
     })
 
 
-@pytest.mark.parametrize("lost_ack", [False, True])
-def test_authority_submit_bypasses_sdk_replay_and_never_waits_for_inclusion(lost_ack):
+def _pool_error(code, message, data):
+    return {"jsonrpc": "2.0", "error": {"code": code, "message": message, "data": data}, "id": 7}
+
+
+@pytest.mark.parametrize(
+    "answer,outcome",
+    [
+        ({"result": _AUTHORITY_TXID}, "acknowledged"),
+        (TimeoutError("acknowledgement was lost after dispatch"), "lost"),
+        # 1013: the node already holds these exact bytes, so the hash is acknowledged.
+        (_pool_error(1013, "Transaction Already Imported", "Already Imported"), "acknowledged"),
+        # 1010 / 1014: the node did not take the extrinsic. Known at once, never resent.
+        (_pool_error(1010, "Invalid Transaction", "Transaction is outdated"),
+         (1010, "stale_nonce", "Invalid Transaction: Transaction is outdated")),
+        (_pool_error(1010, "Invalid Transaction", "Transaction has a bad signature"),
+         (1010, "bad_proof", "Invalid Transaction: Transaction has a bad signature")),
+        (_pool_error(1010, "Invalid Transaction", "Transaction has an ancient birth block"),
+         (1010, "ancient_birth", "Invalid Transaction: Transaction has an ancient birth block")),
+        (_pool_error(1014, "Priority is too low: (18446744073709551615 vs 18446744073709551615)",
+                     "The transaction has too low priority to replace another transaction already in the pool."),
+         (1014, "priority_too_low", None)),
+        (_pool_error(1010, "Invalid Transaction", "Inability to pay some fees (e.g. account balance too low)"),
+         (1010, None, None)),
+        ({"error": "not a mapping"}, (None, None, "malformed error object")),
+        ({"result": "0x" + "9" * 64}, "unacknowledged"),
+        # 1012, verbatim from a node: seen for a lost nonce race AND for a re-send
+        # after inclusion. Neither accepted nor rejected: confirm by hash.
+        ({"jsonrpc": "2.0", "error": {"code": 1012, "message": "Transaction is temporarily banned"}, "id": 7},
+         "banned"),
+    ],
+    ids=["ack", "lost-ack", "1013", "1010-outdated", "1010-bad-proof", "1010-ancient",
+         "1014", "1010-fees", "malformed-error", "other-hash", "1012-banned"],
+)
+def test_authority_submit_bypasses_sdk_replay_and_never_waits_for_inclusion(answer, outcome):
     class OneShotSubstrate(FakeSubstrate):
         max_retries = 5
         retry_timeout = 60.0
@@ -3670,9 +3907,12 @@ def test_authority_submit_bypasses_sdk_replay_and_never_waits_for_inclusion(lost
             self.requests.append(payloads)
             assert self.max_retries == 1
             assert self.retry_timeout == 30.0
-            if lost_ack:
-                raise TimeoutError("acknowledgement was lost after dispatch")
-            return {"rpc_request": [{"result": _AUTHORITY_TXID}]}
+            if isinstance(answer, Exception):
+                raise answer
+            # The REAL shape: the pinned library returns a bounded deque of
+            # responses per request id, not a list. A list-only check here once
+            # made every answer of the node unreadable.
+            return {"rpc_request": deque([answer], maxlen=100)}
 
         def submit_extrinsic(self, *_args, **_kwargs):
             raise AssertionError("SDK subscription/replay entry point must not run")
@@ -3682,11 +3922,31 @@ def test_authority_submit_bypasses_sdk_replay_and_never_waits_for_inclusion(lost
 
     substrate = OneShotSubstrate()
     transport = _real_transport_with(FakeSubtensor(commits=[]), substrate=substrate)
-    if lost_ack:
+    if outcome == "acknowledged":
+        transport.submit_authority_anchor(_authority_submission())
+    elif outcome == "lost":
         with pytest.raises(TimeoutError, match="acknowledgement was lost"):
             transport.submit_authority_anchor(_authority_submission())
+    elif outcome == "banned":
+        with pytest.raises(OSError, match="temporarily banned.*hash remains pending") as banned:
+            transport.submit_authority_anchor(_authority_submission())
+        assert not isinstance(banned.value, AuthorityAnchorRejected)
+    elif outcome == "unacknowledged":
+        with pytest.raises(OSError, match="did not acknowledge the signed hash") as other:
+            transport.submit_authority_anchor(_authority_submission())
+        assert not isinstance(other.value, AuthorityAnchorRejected)
     else:
-        transport.submit_authority_anchor(_authority_submission())
+        code, kind, reason = outcome
+        with pytest.raises(AuthorityAnchorRejected) as rejected:
+            transport.submit_authority_anchor(_authority_submission())
+        assert isinstance(rejected.value, OSError)
+        assert (rejected.value.code, rejected.value.kind) == (code, kind)
+        assert rejected.value.extrinsic_hash == _AUTHORITY_TXID
+        if reason is not None:
+            assert rejected.value.reason == reason
+        assert len(rejected.value.reason) <= 200  # bounded, whatever the node sent
+        assert "never sent again" in str(rejected.value)
+    # One send in every case: a rejection is not a reason to send again.
     assert substrate.requests == [[("rpc_request", "author_submitExtrinsic", ["0x0102"])]]
     assert substrate.max_retries == 5 and substrate.retry_timeout == 60.0
 
@@ -4040,3 +4300,1440 @@ def test_authority_archive_reader_requires_exact_record_inclusion_block(recorded
     assert adapter.read_authority_anchor_at(
         netuid=1, epoch_id=3, domain="vidaio.epoch.anchor.v1", block_number=101,
     ) == expected
+
+
+# --------------------------------------------------------------------------------------
+# Stale chain view: a signer refusal is a definite no-write, never an ambiguous attempt.
+# --------------------------------------------------------------------------------------
+
+
+def _stale_view(reason: str = "best_head_stale") -> ChainViewStale:
+    return ChainViewStale(
+        reason,
+        "best head 9012345 is 312.4s old (limit 60s)",
+        {"best_block": 9012345, "best_head_age_seconds": 312.4},
+    )
+
+
+def _chain_view(*, best_age: float = 6.0, finalized_age: float = 42.0) -> ChainView:
+    now = 1_800_000_000.0
+    return ChainView(
+        best_hash="0x" + "a" * 64,
+        best_block=1000,
+        best_time=now - best_age,
+        finalized_hash="0x" + "f" * 64,
+        finalized_block=997,
+        finalized_time=now - finalized_age,
+        observed_at=now,
+    )
+
+
+def test_signer_refusal_is_never_an_ambiguous_transport_error():
+    # Unknown exception classes bias to ambiguity; a refusal must not, or a write
+    # that was never made leaves a pending intent nothing can settle.
+    for refusal in (
+        _stale_view(),
+        NonceViewIncoherent("nonce_incoherent", "nonce went down"),
+        ChainViewStale("view_unreadable", "could not be read: OSError: socket closed"),
+    ):
+        assert _is_ambiguous_transport_error(refusal) is False
+        outcome = _parse_chain_result(
+            FakeExtrinsicResponse(False, "refused before signing", error=refusal)
+        )
+        assert outcome.success is False
+        assert outcome.transport_error is None
+
+
+def test_real_transport_raises_a_signer_refusal_typed_from_both_sdk_writers():
+    refusal = _stale_view()
+
+    class WriteSdk:
+        def set_weights(self, **kwargs):
+            # raise_error=False: the SDK catches the refusal and stores it.
+            return FakeExtrinsicResponse(False, "refused", error=refusal)
+
+        def commit_reveal_enabled(self, *, netuid):
+            return True
+
+        def set_commitment(self, **kwargs):
+            return FakeExtrinsicResponse(False, "refused", error=refusal)
+
+    transport = _real_transport_with(WriteSdk())
+    with pytest.raises(ChainViewStale) as caught:
+        transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert caught.value is refusal
+    with pytest.raises(ChainViewStale) as caught:
+        transport.set_commitment(netuid=1, payload="anchor")
+    assert caught.value is refusal
+
+
+async def test_stale_view_at_set_weights_is_a_definite_no_write_and_condemns_the_socket():
+    stale = FakeTransport(view=make_view(4), uid_map={"hk-0": 0}, set_result=_stale_view())
+    replacement = FakeTransport(view=make_view(4), uid_map={"hk-0": 0})
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(
+            validator_hotkey="hk-0", netuid=1, weight_readback_delay_seconds=0.0
+        ),
+        transport=stale,
+        connect_transport=lambda: replacement,
+    )
+    adapter.refresh()
+    result = await adapter.set_weights({1: 1.0}, version_key=0)
+    # Returned, not raised: an OSError here is what the weight-setter records as an
+    # ambiguous attempt.
+    assert result.success is False and result.pending_reveal is False
+    assert result.message == (
+        f"{STALE_CHAIN_VIEW_PREFIX} best head 9012345 is 312.4s old (limit 60s)"
+    )
+    assert result.submitted == {}
+    assert len(stale.set_calls) == 1
+    assert adapter._condemned is True
+    # The next call opens a new socket, which may reach a current node.
+    again = await adapter.set_weights({1: 1.0}, version_key=0)
+    assert again.success is True
+    assert len(stale.set_calls) == 1 and len(replacement.set_calls) == 1
+    assert adapter._condemned is False
+
+
+async def test_stale_view_at_a_commitment_stays_typed_and_reconnects_the_anchor_lane():
+    main = FakeTransport(view=make_view(3), uid_map={"hk-0": 0})
+    stale = FakeTransport(view=make_view(3), uid_map={"hk-0": 0}, commit_result=_stale_view())
+    replacement = FakeTransport(view=make_view(3), uid_map={"hk-0": 0})
+    transports = iter((stale, replacement))
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1),
+        transport=main,
+        connect_transport=lambda: next(transports),
+    )
+    with pytest.raises(ChainViewStale, match="312.4s old") as caught:
+        await adapter.anchor_commitment(b"anchor")
+    # Not rewrapped as "transport failure": callers can tell nothing was sent.
+    assert "transport failure" not in str(caught.value)
+    assert adapter._anchor_condemned is True
+    assert await adapter.anchor_commitment(b"anchor") == "0xdeadbeef"
+    assert replacement.commit_calls == ["anchor"]
+    assert main.commit_calls == []
+
+
+async def test_stale_view_at_authority_prepare_stays_typed_and_reconnects():
+    class StalePrepare(AuthorityAnchorTransport):
+        def prepare_authority_anchor(self, *, netuid, payload):
+            self.prepares += 1
+            raise _stale_view("finalized_head_stale")
+
+    stale = StalePrepare()
+    replacement = AuthorityAnchorTransport()
+    transports = iter((stale, replacement))
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1),
+        transport=FakeTransport(),
+        connect_transport=lambda: next(transports),
+    )
+    with pytest.raises(ChainViewStale) as caught:
+        await adapter.prepare_authority_anchor(b"anchor")
+    assert caught.value.reason == "finalized_head_stale"
+    assert stale.submissions == [] and adapter._anchor_condemned is True
+    prepared = await adapter.prepare_authority_anchor(b"anchor")
+    assert prepared["extrinsic_hash"] == _AUTHORITY_TXID
+    assert (stale.prepares, replacement.prepares) == (1, 1)
+
+
+class _DatedTransport(FakeTransport):
+    def __init__(self, view: ChainView | BaseException, **kwargs):
+        super().__init__(**kwargs)
+        self.view_result = view
+        self.view_reads = 0
+
+    def chain_view(self):
+        self.view_reads += 1
+        if isinstance(self.view_result, BaseException):
+            raise self.view_result
+        return self.view_result
+
+
+def test_chain_view_seam_reads_now_and_holds_on_a_stale_or_undated_head():
+    transport = _DatedTransport(_chain_view())
+    adapter = make_adapter(transport)
+    assert adapter.require_fresh_chain_view() is transport.view_result
+    assert adapter.chain_view().as_fields() == {
+        "best_block": 1000, "best_head_age_seconds": 6.0,
+        "finalized_block": 997, "finalized_head_age_seconds": 42.0,
+    }
+    assert transport.view_reads == 2 and adapter._condemned is False
+
+    transport.view_result = _chain_view(best_age=61.0)
+    with pytest.raises(ChainViewStale, match=r"61.0s old \(limit 60s\)") as caught:
+        adapter.require_fresh_chain_view()
+    assert caught.value.reason == "best_head_stale"
+    assert adapter._condemned is True  # the next call reconnects
+    # A caller that checks every few seconds must not reconnect every few seconds:
+    # the socket is replaced at most once a minute while the view stays stale.
+    adapter._condemned = False
+    with pytest.raises(ChainViewStale):
+        adapter.require_fresh_chain_view()
+    assert adapter._condemned is False
+    adapter._stale_view_reconnects["main"] -= 60.0
+    with pytest.raises(ChainViewStale):
+        adapter.require_fresh_chain_view()
+    assert adapter._condemned is True
+
+    adapter = make_adapter(
+        _DatedTransport(_chain_view(finalized_age=400.0)),
+        max_best_head_age_seconds=120.0,
+        max_finalized_head_age_seconds=600.0,
+    )
+    adapter.require_fresh_chain_view()  # the limits are the configured ones
+
+    unreadable = ChainViewStale("view_unreadable", "could not be read: UnknownBlock")
+    adapter = make_adapter(_DatedTransport(unreadable))
+    with pytest.raises(ChainViewStale) as caught:
+        adapter.require_fresh_chain_view()
+    assert caught.value is unreadable
+
+    adapter = make_adapter(_DatedTransport(RuntimeError("socket closed")))
+    with pytest.raises(ChainStateUnavailable, match="cannot read a dated chain view"):
+        adapter.chain_view()
+
+    # A transport that cannot date its heads is UNKNOWN, never assumed recent.
+    adapter = make_adapter(FakeTransport())
+    with pytest.raises(ChainStateUnavailable, match="cannot date the chain head"):
+        adapter.require_fresh_chain_view()
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"max_best_head_age_seconds": 23.0},
+        {"max_best_head_age_seconds": 241.0, "max_finalized_head_age_seconds": 300.0},
+        {"max_best_head_age_seconds": 120.0, "max_finalized_head_age_seconds": 100.0},
+    ],
+)
+def test_adapter_config_rejects_head_age_limits_that_break_the_guard(limits):
+    with pytest.raises(ValueError, match="head_age_seconds"):
+        BittensorAdapterConfig(validator_hotkey="hk-0", **limits)
+
+
+def test_head_age_limits_default_and_reach_the_adapter_from_chain_config():
+    from vidaio.chain import ChainConfig
+    from vidaio.chain.factory import _bittensor_adapter_config
+
+    defaults = _bittensor_adapter_config(ChainConfig(mode="bittensor", validator_hotkey="hk"))
+    assert defaults.max_best_head_age_seconds == 60.0
+    assert defaults.max_finalized_head_age_seconds == 150.0
+    tuned = _bittensor_adapter_config(
+        ChainConfig(
+            mode="bittensor", validator_hotkey="hk",
+            max_best_head_age_seconds=90, max_finalized_head_age_seconds=240,
+        )
+    )
+    policy = tuned.signing_policy()
+    assert (policy.max_best_head_age_seconds, policy.max_finalized_head_age_seconds) == (90.0, 240.0)
+    with pytest.raises(ValueError, match="must not be below"):
+        ChainConfig(max_best_head_age_seconds=120, max_finalized_head_age_seconds=100)
+
+
+class _GuardedSubstrate(FakeSubstrate):
+    """Heads, timestamps and one account's nonce, for the installed guard."""
+
+    HEAD, FINAL, LAGGING = "0x" + "a" * 64, "0x" + "f" * 64, "0x" + "1" * 64
+    NOW = 1_800_000_000.0
+
+    def __init__(self, *, best_age=6.0, nonce=17, pool_index=17, lagging_head=None):
+        super().__init__()
+        self.best_age, self.nonce, self.pool_index = best_age, nonce, pool_index
+        self.lagging_head = lagging_head
+        self.calls = []
+
+    def get_chain_head(self):
+        # Once something is signed, the next (unpinned) head read is answered by a
+        # node that is behind, when the test asks for one.
+        if self.calls and self.lagging_head is not None:
+            return self.LAGGING
+        return self.HEAD
+
+    def get_chain_finalised_head(self):
+        return self.FINAL
+
+    def get_block_number(self, block_hash=None):
+        return {self.HEAD: 1000, self.FINAL: 997, self.LAGGING: self.lagging_head}[
+            block_hash
+        ]
+
+    def get_block_hash(self, block_id):
+        # As the pinned library does: a height whose hash it has resolved is
+        # answered from its own memory.
+        return {1000: self.HEAD, 997: self.FINAL}.get(block_id, f"0x{block_id:064x}")
+
+    def query(self, module, storage_function, params=None, block_hash=None):
+        if (module, storage_function) == ("Timestamp", "Now"):
+            age = self.best_age + (0.0 if block_hash == self.HEAD else 36.0)
+            return types.SimpleNamespace(value=int((self.NOW - age) * 1000))
+        assert (module, storage_function, params) == ("System", "Account", ["hk-0"])
+        return types.SimpleNamespace(value={"nonce": self.nonce})
+
+    def get_account_next_index(self, account_address):
+        return self.pool_index
+
+    def compose_call(self, **kwargs):
+        return "commitment-call"
+
+    def create_signed_extrinsic(
+        self, call, keypair, era=None, nonce=None, tip=0, tip_asset_id=None, signature=None
+    ):
+        self.calls.append({"era": era, "nonce": nonce})
+        return types.SimpleNamespace(
+            extrinsic_hash=bytes.fromhex(_AUTHORITY_TXID[2:]), data="0x0102"
+        )
+
+    def create_scale_object(self, name, *, data):
+        return types.SimpleNamespace(decode=lambda: {"era": (128, 40), "nonce": 17})
+
+
+def _guarded_transport(substrate):
+    transport = _real_transport_with(FakeSubtensor(commits=[]), substrate=substrate)
+    transport._hotkey = types.SimpleNamespace(ss58_address="hk-0")
+    transport._log = logging.getLogger("test.transport")
+    transport._signing_guard = install_signing_guards(
+        substrate,
+        policy=transport._config.signing_policy(),
+        clock=lambda: _GuardedSubstrate.NOW,
+        log=transport._log,
+    )
+    return transport
+
+
+def test_authority_prepare_signs_from_the_verified_view_and_records_it():
+    substrate = _GuardedSubstrate(nonce=17, pool_index=15, lagging_head=990)
+    transport = _guarded_transport(substrate)
+    prepared = transport.prepare_authority_anchor(netuid=1, payload="anchor")
+    # State nonce over a lagging pool index; era counted from the verified finalized head.
+    assert substrate.calls == [{"era": {"period": 128, "current": 997}, "nonce": 17}]
+    view = prepared["signing_view"]
+    assert (view["best_block"], view["finalized_block"]) == (1000, 997)
+    assert (view["state_nonce_best"], view["pool_index"], view["nonce"]) == (17, 15, 17)
+    # The unpinned head read after signing was answered by a node ten blocks behind:
+    # the dispatch-deadline check and the expiry search never start below the
+    # verified head.
+    assert prepared["submit_block"] == 1000
+    assert prepared["extrinsic_hash"] == _AUTHORITY_TXID
+
+
+def test_authority_prepare_on_a_stale_view_signs_nothing():
+    substrate = _GuardedSubstrate(best_age=7200.0)
+    transport = _guarded_transport(substrate)
+    with pytest.raises(ChainViewStale, match="7200.0s old") as caught:
+        transport.prepare_authority_anchor(netuid=1, payload="anchor")
+    assert caught.value.reason == "best_head_stale"
+    assert substrate.calls == []
+    assert transport._signing_guard.refusals == 1
+
+
+def test_real_transport_chain_view_dates_both_heads_without_reading_a_nonce():
+    substrate = _GuardedSubstrate()
+    substrate.get_account_next_index = lambda address: pytest.fail("no nonce read")
+    transport = _real_transport_with(FakeSubtensor(commits=[]), substrate=substrate)
+    view = transport.chain_view()
+    assert (view.best_block, view.finalized_block) == (1000, 997)
+    assert view.finalized_time == pytest.approx(_GuardedSubstrate.NOW - 42.0)
+
+
+def test_startup_sdk_contract_requires_the_signer_seam_on_writable_transports_only():
+    class NoNonceArgument(FakeSubstrate):
+        def create_signed_extrinsic(self, call, keypair, era=None):
+            raise AssertionError("never called")
+
+    transport = _real_transport_with(CompatibleV105Sdk(), substrate=NoNonceArgument())
+    with pytest.raises(RuntimeError, match=r"create_signed_extrinsic lacks nonce"):
+        transport._validate_sdk_contract()
+    transport._config = BittensorAdapterConfig(read_only=True, netuid=1)
+    transport._validate_sdk_contract()  # a reader signs nothing
+
+
+def test_startup_sdk_contract_reads_through_the_failover_substrate_wrappers():
+    """With fallback endpoints the SDK's substrate hides every method's parameters."""
+    from functools import partial
+
+    class Failover(FakeSubstrate):
+        def __init__(self):
+            super().__init__()
+            names = [
+                "get_chain_head", "get_chain_finalised_head", "get_block_number",
+                "get_block_hash", "query", "query_map", "get_account_next_index",
+                "create_signed_extrinsic",
+            ]
+            self._original_methods = {name: getattr(self, name) for name in names}
+            for name in names:
+                setattr(self, name, partial(self._retry, name))
+
+        def _retry(self, method_name, *args, **kwargs):
+            return self._original_methods[method_name](*args, **kwargs)
+
+    transport = _real_transport_with(CompatibleV105Sdk(), substrate=Failover())
+    transport._validate_sdk_contract()
+
+    class LegacyFailover(Failover):
+        def get_block_hash(self, block_number):
+            return f"0x{block_number:064x}"
+
+    transport._substrate = LegacyFailover()
+    with pytest.raises(RuntimeError, match=r"get_block_hash lacks block_id"):
+        transport._validate_sdk_contract()
+
+
+# --------------------------------------------------------------------------------------
+# Handshake credentials: installed before the first dial, never silently unsent.
+# --------------------------------------------------------------------------------------
+
+_KEYED = "wss://rpc.example.org:443"
+_KEYED_AUTH = {_KEYED: {"secret_env": "CHAIN_RPC_KEY"}}
+
+
+def _connecting_transport(config, *, subtensor):
+    import vidaio.chain.bittensor_adapter as module
+
+    transport = object.__new__(_RealSubtensorTransport)
+    transport._config = config
+    transport._log = logging.getLogger("test.transport")
+    transport._endpoint_auth = None
+    transport._bt = types.SimpleNamespace(Subtensor=subtensor)
+    return transport, module
+
+
+def test_connect_installs_the_header_hook_before_dialing_and_passes_readers_too(monkeypatch):
+    events = []
+
+    def subtensor(*, network, fallback_endpoints=None, archive_endpoints=None):
+        events.append(("dial", network))
+        return "sdk"
+
+    monkeypatch.setenv("CHAIN_RPC_KEY", "k3y-7f2c9d41b6a84e0f9c1d")
+    for read_only in (False, True):
+        config = BittensorAdapterConfig(
+            validator_hotkey="" if read_only else "hk-0", endpoint=_KEYED,
+            endpoint_auth=_KEYED_AUTH, read_only=read_only,
+        )
+        transport, module = _connecting_transport(config, subtensor=subtensor)
+        monkeypatch.setattr(
+            module, "install_handshake_headers",
+            lambda table: events.append(("install", repr(table))) or table,
+        )
+        assert transport._connect_with_retry(_KEYED) == "sdk"
+        assert transport._endpoint_auth is not None
+    assert events == [
+        ("install", "EndpointAuthTable(wss://rpc.example.org:443)"), ("dial", _KEYED),
+    ] * 2
+
+
+def test_connect_without_credentials_never_touches_the_library_seam(monkeypatch):
+    config = BittensorAdapterConfig(validator_hotkey="hk-0", endpoint=_KEYED)
+    transport, module = _connecting_transport(config, subtensor=lambda **kwargs: "sdk")
+    monkeypatch.setattr(
+        module, "install_handshake_headers",
+        lambda table: pytest.fail("no credential is configured"),
+    )
+    assert transport._connect_with_retry(_KEYED) == "sdk"
+    assert transport._endpoint_auth is None
+
+
+def test_library_that_cannot_send_the_header_is_not_retried_and_never_dialed(monkeypatch):
+    from vidaio.chain.endpoint_auth import EndpointAuthError
+
+    config = BittensorAdapterConfig(
+        validator_hotkey="hk-0", endpoint=_KEYED, endpoint_auth=_KEYED_AUTH
+    )
+    transport, module = _connecting_transport(
+        config, subtensor=lambda **kwargs: pytest.fail("dialed without the credential")
+    )
+
+    def refuse(table):
+        raise EndpointAuthError("refusing to connect: the connect seam moved")
+
+    monkeypatch.setattr(module, "install_handshake_headers", refuse)
+    monkeypatch.setattr(module.time, "sleep", lambda _: pytest.fail("a refusal is not retried"))
+    with pytest.raises(EndpointAuthError, match="refusing to connect"):
+        transport._connect_with_retry(_KEYED)
+
+
+def test_socket_opened_without_its_configured_header_is_closed_and_refused():
+    from vidaio.chain.endpoint_auth import EndpointAuthError, EndpointAuthTable
+
+    config = BittensorAdapterConfig(
+        validator_hotkey="hk-0", endpoint=_KEYED,
+        fallback_endpoints=("wss://archive.example.net:443",), endpoint_auth=_KEYED_AUTH,
+    )
+    closed = []
+    transport = object.__new__(_RealSubtensorTransport)
+    transport._config = config
+    transport._subtensor = types.SimpleNamespace(close=lambda: closed.append(True))
+    transport._substrate = types.SimpleNamespace(url=_KEYED)
+    transport._endpoint_auth = config.endpoint_auth_table()  # nothing recorded as sent
+    assert transport.handshake_header_status() == {
+        "header_configured": True, "header_sent": False,
+    }
+    with pytest.raises(EndpointAuthError, match="no handshake header was sent"):
+        transport._require_handshake_header_sent()
+    assert closed == [True]
+
+    transport._endpoint_auth.note_sent(_KEYED)
+    transport._require_handshake_header_sent()
+    assert transport.handshake_header_status() == {
+        "header_configured": True, "header_sent": True,
+    }
+    # The library fell over to a fallback with no entry: nothing is owed to it.
+    transport._substrate = types.SimpleNamespace(url="wss://archive.example.net:443")
+    transport._require_handshake_header_sent()
+    assert transport.handshake_header_status() == {
+        "header_configured": False, "header_sent": False,
+    }
+    assert isinstance(transport._endpoint_auth, EndpointAuthTable)
+
+
+def test_adapter_reports_two_booleans_and_nothing_else_about_its_credential():
+    class Keyed(FakeTransport):
+        def handshake_header_status(self):
+            return {"header_configured": True, "header_sent": True, "value": "never"}
+
+    assert make_adapter(Keyed()).endpoint_auth_status() == {
+        "header_configured": True, "header_sent": True,
+    }
+    plain = make_adapter(FakeTransport())
+    assert plain.endpoint_auth_status() == {"header_configured": False, "header_sent": False}
+
+
+# --------------------------------------------------------------------------------------
+# A write that signed nothing cannot have sent anything: never an ambiguous attempt.
+# --------------------------------------------------------------------------------------
+
+
+class _CountingSdk:
+    """An SDK whose write fails either before or after it signs."""
+
+    def __init__(self, guard, *, sign_first: bool, probe_error=None, raises=False):
+        self.guard, self.sign_first = guard, sign_first
+        self.probe_error, self.raises = probe_error, raises
+
+    def commit_reveal_enabled(self, *, netuid):
+        if self.probe_error is not None:
+            raise self.probe_error
+        return True
+
+    def _write(self):
+        if self.sign_first:
+            self.guard.signatures += 1  # the extrinsic was signed, then the socket died
+        error = OSError("websocket closed")
+        if self.raises:
+            raise error
+        return FakeExtrinsicResponse(False, "lost", error=error)
+
+    def set_weights(self, **kwargs):
+        return self._write()
+
+    def set_commitment(self, **kwargs):
+        return self._write()
+
+
+def _counting_transport(**sdk):
+    guard = types.SimpleNamespace(signatures=3)
+    transport = _real_transport_with(_CountingSdk(guard, **sdk))
+    transport._signing_guard = guard
+    return transport
+
+
+@pytest.mark.parametrize(
+    "sdk",
+    [
+        {"sign_first": False},  # a read the SDK makes before it signs failed
+        {"sign_first": False, "raises": True},
+        {"sign_first": False, "probe_error": OSError("probe socket closed")},
+    ],
+)
+def test_write_that_failed_before_signing_is_a_typed_no_write(sdk):
+    transport = _counting_transport(**sdk)
+    with pytest.raises(NothingSigned, match="nothing was sent") as caught:
+        transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert caught.value.reason == "failed_before_signing"
+    assert isinstance(caught.value.__cause__, OSError)
+    assert _is_ambiguous_transport_error(caught.value) is False
+    if "probe_error" not in sdk:
+        with pytest.raises(NothingSigned):
+            transport.set_commitment(netuid=1, payload="anchor")
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_write_that_failed_after_signing_stays_ambiguous(raises):
+    transport = _counting_transport(sign_first=True, raises=raises)
+    with pytest.raises(OSError, match="websocket closed") as caught:
+        transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert not isinstance(caught.value, ChainViewStale)
+    with pytest.raises(OSError, match="websocket closed") as caught:
+        transport.set_commitment(netuid=1, payload="anchor")
+    assert not isinstance(caught.value, ChainViewStale)
+
+
+async def test_no_write_from_the_transport_is_returned_as_a_definite_result():
+    failure = NothingSigned("failed_before_signing", "the write failed before any "
+                            "extrinsic was signed, so nothing was sent: OSError: closed")
+    transport = FakeTransport(view=make_view(4), uid_map={"hk-0": 0}, set_result=failure)
+    adapter = make_adapter(transport)
+    adapter.refresh()
+    result = await adapter.set_weights({1: 1.0}, version_key=0)
+    assert result.success is False
+    # Its own label: a write that failed before signing is not a stale endpoint.
+    assert result.message.startswith(f"{NO_WRITE_PREFIX} the write failed before")
+    assert adapter._condemned is True
+
+
+def test_signer_failure_after_the_view_check_is_typed_and_not_counted_as_a_signature():
+    class FailingSigner(_GuardedSubstrate):
+        def create_signed_extrinsic(self, call, keypair, era=None, nonce=None, tip=0,
+                                    tip_asset_id=None, signature=None):
+            raise ConnectionError("socket closed while resolving the era block hash")
+
+    substrate = FailingSigner()
+    transport = _guarded_transport(substrate)
+    with pytest.raises(NothingSigned, match="nothing was signed or sent") as caught:
+        transport.prepare_authority_anchor(netuid=1, payload="anchor")
+    assert caught.value.reason == "signing_failed"
+    assert isinstance(caught.value.__cause__, ConnectionError)
+    assert transport._signing_guard.signatures == 0
+
+    working = _guarded_transport(_GuardedSubstrate())
+    working.prepare_authority_anchor(netuid=1, payload="anchor")
+    assert working._signing_guard.signatures == 1
+
+
+@pytest.mark.parametrize("reason,sockets", [("best_head_stale", 4), ("view_unreadable", 1)])
+async def test_refused_prepare_replaces_the_signing_socket_a_bounded_number_of_times(
+    reason, sockets,
+):
+    # An indexed epoch is waiting and its window is 20 blocks: a stale signing
+    # socket is replaced at once, without the once-a-minute cap, three times in a
+    # row. After that the cap applies, so a refusal no new socket cures (every
+    # endpoint behind) is not a reconnect on every 15 s tick. A pinned read that
+    # some node could not answer is per-request routing: a new socket reaches the
+    # same nodes, so none is opened.
+    import vidaio.chain.bittensor_adapter as module
+
+    refusing = [True]
+
+    class StalePrepare(AuthorityAnchorTransport):
+        def prepare_authority_anchor(self, *, netuid, payload):
+            if refusing[0]:
+                raise _stale_view(reason)
+            return super().prepare_authority_anchor(netuid=netuid, payload=payload)
+
+    opened = []
+
+    def connect():
+        opened.append(StalePrepare())
+        return opened[-1]
+
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1),
+        transport=FakeTransport(), connect_transport=connect,
+    )
+    for _ in range(8):  # eight finalizer ticks inside one minute
+        with pytest.raises(ChainViewStale):
+            await adapter.prepare_authority_anchor(b"anchor")
+    # The first socket, then one per immediate replacement.
+    assert len(opened) == sockets
+    if reason == "view_unreadable":
+        return
+    assert sockets == 1 + module._PREPARE_IMMEDIATE_RECONNECTS
+    # A minute later: one more, and then none again.
+    adapter._stale_view_reconnects["anchor"] -= 60.0
+    for _ in range(3):
+        with pytest.raises(ChainViewStale):
+            await adapter.prepare_authority_anchor(b"anchor")
+    assert len(opened) == sockets + 1
+    # A prepare that succeeds gives the next run of refusals its immediate ones back.
+    adapter._stale_view_reconnects["anchor"] -= 60.0
+    with pytest.raises(ChainViewStale):
+        await adapter.prepare_authority_anchor(b"anchor")
+    refusing[0] = False
+    await adapter.prepare_authority_anchor(b"anchor")
+    refusing[0] = True
+    before = len(opened)
+    for _ in range(8):
+        with pytest.raises(ChainViewStale):
+            await adapter.prepare_authority_anchor(b"anchor")
+    assert len(opened) == before + module._PREPARE_IMMEDIATE_RECONNECTS
+
+
+def test_signing_lane_is_judged_by_itself_and_its_idle_probe_reconnects_once_a_minute():
+    # Production opens two sockets. The read socket is current; the signing socket,
+    # opened an epoch ago, is on a node that fell behind. Asking the read lane says
+    # "fresh"; only the signing lane's own answer matters before an anchor.
+    main = _DatedTransport(_chain_view())
+    opened = []
+
+    def connect():
+        opened.append(_DatedTransport(_chain_view(best_age=7200.0, finalized_age=7236.0)))
+        return opened[-1]
+
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1),
+        transport=main, connect_transport=connect,
+    )
+    assert adapter.require_fresh_chain_view().best_block == 1000
+    for _ in range(3):
+        with pytest.raises(ChainViewStale, match="7200.0s old") as stale:
+            adapter.require_fresh_anchor_view()
+        assert stale.value.reason == "best_head_stale"
+    # Re-read three times from a fresh head before each refusal; while nothing is
+    # waiting to be signed, the socket is replaced at most once a minute.
+    assert opened[0].view_reads == 3 and len(opened) == 2
+    assert main.view_reads == 1 and adapter._condemned is False
+    opened[-1].view_result = _chain_view()
+    assert adapter.require_fresh_anchor_view().finalized_block == 997
+
+
+def test_fresh_view_is_read_again_before_refusing_and_unanswered_pins_never_reconnect():
+    answers = [_chain_view(best_age=300.0), _chain_view()]
+
+    class Flapping(FakeTransport):
+        reads = 0
+
+        def chain_view(self):
+            self.reads += 1
+            return answers.pop(0)
+
+    transport = Flapping()
+    adapter = make_adapter(transport)
+    # One answer came from a node that is behind; the next read is current.
+    assert adapter.require_fresh_chain_view().best_age_seconds == 6.0
+    assert transport.reads == 2 and adapter._condemned is False
+
+    unreadable = ChainViewStale("view_unreadable", "could not be read: UnknownBlock")
+    adapter = make_adapter(_DatedTransport(unreadable))
+    for _ in range(5):
+        with pytest.raises(ChainViewStale):
+            adapter.require_fresh_chain_view()
+    assert adapter._condemned is False and adapter._consecutive_failures == 0
+
+
+# --------------------------------------------------------------------------------------
+# A signed extrinsic is sent once; "outdated" about a second copy is not a rejection.
+# --------------------------------------------------------------------------------------
+
+
+class _ReplayingSubstrate(FakeSubstrate):
+    max_retries = 5
+    ws = "socket-1"
+    url = "wss://rpc.example.org:443"
+
+
+class _OutdatedSdk:
+    """Answers the write with the pool's 1010 "outdated"; may reconnect while writing."""
+
+    def __init__(self, substrate, guard, *, reconnects: bool):
+        self.substrate, self.guard, self.reconnects = substrate, guard, reconnects
+        self.retries_seen = []
+
+    def commit_reveal_enabled(self, *, netuid):
+        return True
+
+    def _write(self):
+        self.retries_seen.append(self.substrate.max_retries)
+        self.guard.signatures += 1  # the extrinsic was signed and sent
+        if self.reconnects:
+            self.substrate.ws = "socket-2"  # the library reopened the connection
+        return FakeExtrinsicResponse(
+            False,
+            "Subtensor returned `SubstrateRequestException(Invalid Transaction)` error."
+            " This means: `Transaction is outdated`.",
+            error=RuntimeError("Invalid Transaction: Transaction is outdated"),
+        )
+
+    def set_weights(self, **kwargs):
+        return self._write()
+
+    def set_commitment(self, **kwargs):
+        return self._write()
+
+
+def _replay_transport(*, reconnects: bool):
+    substrate = _ReplayingSubstrate()
+    guard = types.SimpleNamespace(signatures=0)
+    sdk = _OutdatedSdk(substrate, guard, reconnects=reconnects)
+    transport = _real_transport_with(sdk, substrate=substrate)
+    transport._signing_guard = guard
+    return transport, sdk, substrate
+
+
+def test_sdk_writes_send_once_and_restore_the_library_retry_count():
+    transport, sdk, substrate = _replay_transport(reconnects=False)
+    transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    with pytest.raises(OSError, match="set_commitment rejected"):
+        transport.set_commitment(netuid=1, payload="anchor")
+    # While the SDK writes, the library may not re-send the signed bytes on a
+    # silent socket; afterwards its own retry count is back.
+    assert sdk.retries_seen == [1, 1] and substrate.max_retries == 5
+
+
+def test_outdated_after_the_connection_changed_is_unknown_not_a_rejection():
+    # The same signed bytes may have gone out twice. The node's "outdated" is then
+    # about the second copy, once the first is in a block.
+    transport, _, _ = _replay_transport(reconnects=True)
+    with pytest.raises(OSError, match="earlier copy of the same signed extrinsic") as raised:
+        transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert not isinstance(raised.value, ChainViewStale)  # not a no-write either
+
+    # One connection, one send: "outdated" is the node's answer to that send.
+    transport, _, _ = _replay_transport(reconnects=False)
+    success, message, _ = transport.set_weights(
+        netuid=1, uids=[2], weights=[U16_MAX], version_key=12
+    )
+    assert success is False and _classify_pool_rejection(message) == "stale_nonce"
+
+
+# --------------------------------------------------------------------------------------
+# The node's real answers (local chain, pinned libraries) and what follows from each.
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("shape", ["string", "mapping", "empty", "two"])
+def test_authority_submit_still_refuses_an_answer_that_is_not_one_response(shape):
+    answers = {"string": "0xabc", "mapping": {"result": _AUTHORITY_TXID}, "empty": deque(),
+               "two": deque([{"result": _AUTHORITY_TXID}, {"result": _AUTHORITY_TXID}])}
+
+    class Substrate(FakeSubstrate):
+        max_retries, retry_timeout = 5, 60.0
+
+        def make_payload(self, name, method, params):
+            return (name, method, params)
+
+        def _make_rpc_request(self, payloads):
+            return {"rpc_request": answers[shape]}
+
+    transport = _real_transport_with(FakeSubtensor(commits=[]), substrate=Substrate())
+    with pytest.raises(OSError, match="acknowledgement is malformed"):
+        transport.submit_authority_anchor(_authority_submission())
+
+
+def test_temporarily_banned_is_ambiguous_and_the_real_texts_classify():
+    banned = SubstrateRequestException(
+        "{'code': 1012, 'message': 'Transaction is temporarily banned'}"
+    )
+    assert _is_ambiguous_transport_error(banned) is True
+    assert _is_ambiguous_transport_error(RuntimeError("`Custom type(1012)` error")) is True
+    assert _classify_pool_rejection("Transaction is temporarily banned") is None
+    for text, kind in (
+        ("Invalid Transaction: Transaction is outdated", "stale_nonce"),
+        ("Invalid Transaction: Transaction has a bad signature", "bad_proof"),
+        ("Invalid Transaction: Transaction has an ancient birth block", "ancient_birth"),
+        ("... the nonce was taken by another extrinsic", "nonce_taken"),
+    ):
+        assert _classify_pool_rejection(text) == kind
+
+
+class _SettlingSubstrate(FakeSubstrate):
+    """Finalized state after a banned answer: who got nonce 7, and in which block."""
+
+    ws, url, max_retries = "socket", "wss://rpc.example.org:443", 5
+
+    def __init__(self, *, state_nonce, included_at=None, finalized=105, executed=True):
+        super().__init__()
+        self.state_nonce, self.included_at, self.finalized = state_nonce, included_at, finalized
+        self.executed = executed
+        self.polls = 0
+        self.searched = []
+
+    def get_chain_finalised_head(self):
+        self.polls += 1
+        return "0xfinalized"
+
+    def get_block_number(self, block_hash=None):
+        return self.finalized
+
+    def query(self, module, storage_function, params=None, block_hash=None):
+        assert (module, storage_function, params) == ("System", "Account", ["hk-0"])
+        return types.SimpleNamespace(value={"nonce": self.state_nonce})
+
+    def rpc_request(self, method, params):
+        assert method == "chain_getBlockHash"
+        self.searched.append(params[0])
+        return {"result": f"0x{params[0]:064x}"}
+
+    def get_extrinsics(self, block_hash=None):
+        if self.included_at is not None and int(block_hash, 16) == self.included_at:
+            return [types.SimpleNamespace(extrinsic_hash=bytes.fromhex(_AUTHORITY_TXID[2:]))]
+        return []
+
+    def retrieve_extrinsic_by_hash(self, block_hash, txid):
+        return types.SimpleNamespace(
+            is_success=self.executed,
+            error_message=None if self.executed else {"name": "SettingWeightsTooFast"},
+        )
+
+
+#: The signature under test: nonce 7, signed from a view whose finalized head was 98
+#: and whose best head was 100.
+_SIGNED = {"hash": _AUTHORITY_TXID, "nonce": 7, "best_block": 100, "finalized_block": 98,
+           "address": "hk-0"}
+
+
+def _answering_transport(substrate, monkeypatch, *, answer):
+    """A write that is signed and then answered 1012 "banned" or 1010 "outdated"."""
+    import vidaio.chain.bittensor_adapter as module
+
+    guard = types.SimpleNamespace(signatures=0, last_signed=None)
+
+    class Sdk:
+        def commit_reveal_enabled(self, *, netuid):
+            return True
+
+        def set_weights(self, **kwargs):
+            guard.signatures += 1
+            guard.last_signed = dict(_SIGNED)
+            if answer == "outdated":
+                return FakeExtrinsicResponse(
+                    False,
+                    "Subtensor returned `SubstrateRequestException(Invalid Transaction)`"
+                    " error. This means: `Transaction is outdated`.",
+                    error=RuntimeError("Invalid Transaction: Transaction is outdated"),
+                )
+            error = SubstrateRequestException(
+                "{'code': 1012, 'message': 'Transaction is temporarily banned'}")
+            return FakeExtrinsicResponse(False, "`Custom type(1012)` error", error=error)
+
+    transport = _real_transport_with(Sdk(), substrate=substrate)
+    transport._signing_guard = guard
+    transport._log = logging.getLogger("test.transport")
+    monkeypatch.setattr(module, "_BANNED_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    return transport
+
+
+def _banned_transport(substrate, monkeypatch):
+    return _answering_transport(substrate, monkeypatch, answer="banned")
+
+
+def test_banned_write_whose_hash_is_in_a_finalized_block_is_settled_as_landed(monkeypatch):
+    substrate = _SettlingSubstrate(state_nonce=8, included_at=103)
+    transport = _banned_transport(substrate, monkeypatch)
+    success, message, commit_reveal = transport.set_weights(
+        netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert success is True and commit_reveal is True
+    assert "found in finalized block 103" in message
+
+
+async def test_banned_write_that_lost_its_nonce_is_a_definite_no_write_retried_soon(monkeypatch):
+    # Another extrinsic of this account took nonce 7: state has passed it and our
+    # hash is in none of the finalized blocks since the view. Nothing landed; this
+    # used to stay pending and hold every attempt for about three hours.
+    substrate = _SettlingSubstrate(state_nonce=8)
+    transport = _banned_transport(substrate, monkeypatch)
+    success, message, _ = transport.set_weights(
+        netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert success is False
+    # Every finalized block after the one the signature was made from, not after
+    # the best head it saw: 99 and 100 are searched too.
+    assert "none of the finalized blocks 99..105" in message
+    assert substrate.searched == [99, 100, 101, 102, 103, 104, 105]
+    assert _classify_pool_rejection(message) == "nonce_taken"
+    # The verdict is not the tempo gate, whatever the node's own wording was.
+    assert "tempo" not in message.lower() and not is_tempo_gate_message(message)
+
+
+def test_banned_write_that_finality_has_not_decided_stays_unknown(monkeypatch):
+    substrate = _SettlingSubstrate(state_nonce=7)  # state has not passed our nonce
+    transport = _banned_transport(substrate, monkeypatch)
+    with pytest.raises(SubstrateRequestException, match="temporarily banned"):
+        transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert substrate.polls >= 1
+
+
+# --------------------------------------------------------------------------------------
+# A stale primary fails over; a local secret mistake refuses at once.
+# --------------------------------------------------------------------------------------
+
+_PRIMARY, _SECOND, _THIRD = (
+    "wss://rpc.example.org:443", "wss://archive.example.net:443", "wss://third.example.net:443")
+
+
+def test_stale_primary_is_followed_by_each_fallback_before_the_check_gives_up():
+    opened = []
+
+    def connect():
+        # The second socket (first fallback) is stale too; the third is current.
+        view = _chain_view(best_age=400.0) if len(opened) == 0 else _chain_view()
+        opened.append(_DatedTransport(view))
+        return opened[-1]
+
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1, endpoint=_PRIMARY,
+                               fallback_endpoints=(_SECOND, _THIRD)),
+        transport=_DatedTransport(_chain_view(best_age=400.0)), connect_transport=connect,
+    )
+    assert adapter._rotated_config().endpoint == _PRIMARY
+    assert adapter.require_fresh_chain_view().best_age_seconds == 6.0
+    assert len(opened) == 2
+    rotated = adapter._rotated_config()
+    assert (rotated.endpoint, rotated.fallback_endpoints) == (_THIRD, (_PRIMARY, _SECOND))
+
+
+def test_without_a_fallback_a_stale_view_refuses_as_before():
+    adapter = make_adapter(_DatedTransport(_chain_view(best_age=400.0)), endpoint=_PRIMARY)
+    with pytest.raises(ChainViewStale):
+        adapter.require_fresh_chain_view()
+    assert adapter._rotated_config().endpoint == _PRIMARY and adapter._next_endpoint() is False
+
+
+async def test_refused_set_weights_moves_to_the_fallback_and_reconnects_once_a_minute():
+    opened = []
+
+    def connect():
+        opened.append(FakeTransport(view=make_view(4), uid_map={"hk-0": 0},
+                                    set_result=_stale_view()))
+        return opened[-1]
+
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1, endpoint=_PRIMARY,
+                               fallback_endpoints=(_SECOND,)),
+        transport=FakeTransport(view=make_view(4), uid_map={"hk-0": 0},
+                                set_result=_stale_view()),
+        connect_transport=connect,
+    )
+    adapter.refresh()
+    for _ in range(4):  # four refused writes inside one minute
+        result = await adapter.set_weights({1: 1.0}, version_key=0)
+        assert result.message.startswith(STALE_CHAIN_VIEW_PREFIX)
+    assert len(opened) == 1  # one new socket, not four
+    assert adapter._rotated_config().endpoint == _SECOND
+
+
+def test_local_secret_mistake_refuses_before_any_dial_and_is_never_retried(monkeypatch, caplog):
+    from vidaio.chain.endpoint_auth import EndpointAuthError
+
+    monkeypatch.delenv("CHAIN_RPC_KEY", raising=False)
+    config = BittensorAdapterConfig(
+        validator_hotkey="hk-0", endpoint=_KEYED, endpoint_auth=_KEYED_AUTH)
+    dials = []
+
+    def subtensor(**kwargs):
+        dials.append(kwargs)
+        raise EndpointAuthError("handshake secret of chain.endpoint_auth entry 1 is not set")
+
+    transport, module = _connecting_transport(config, subtensor=subtensor)
+    monkeypatch.setattr(module, "install_handshake_headers", lambda table: table)
+    monkeypatch.setattr(module.time, "sleep", lambda _: pytest.fail("not retried"))
+    with pytest.raises(EndpointAuthError, match=r"entry 1 \(secret_env\) is not set") as unset:
+        transport._connect_with_retry(_KEYED)
+    assert dials == []  # the secret is read before the first dial
+    assert "CHAIN_RPC_KEY" not in str(unset.value)  # what the field holds is not repeated
+
+    # A credential error raised by the dial itself (a rotated-away file) is not
+    # retried either, and an ordinary failure says why in the warning.
+    monkeypatch.setenv("CHAIN_RPC_KEY", "k3y-7f2c9d41b6a84e0f9c1d")
+    with pytest.raises(EndpointAuthError):
+        transport._connect_with_retry(_KEYED)
+    assert len(dials) == 1
+
+    failures = iter([ConnectionError("HTTP 401"), None])
+    transport._bt = types.SimpleNamespace(
+        Subtensor=lambda **kwargs: (_ for _ in ()).throw(e) if (e := next(failures)) else "sdk")
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    with caplog.at_level(logging.WARNING, logger="test.transport"):
+        assert transport._connect_with_retry(_KEYED) == "sdk"
+    [warning] = [r for r in caplog.records if "connect failed" in r.getMessage()]
+    assert warning.fields == {"attempt": 1, "error": "ConnectionError: HTTP 401"}
+
+
+# --------------------------------------------------------------------------------------
+# The verdict after a banned answer is not the tempo gate.
+# --------------------------------------------------------------------------------------
+
+
+def test_tempo_gate_is_a_word_and_is_not_found_inside_temporarily():
+    from vidaio.chain.bittensor_adapter import _normalize_reject_message
+
+    for gate in ("tempo gate: too soon", "Tempo gate: rate-limit window open (3/100)",
+                 "tempo-gated", "TEMPO"):
+        assert is_tempo_gate_message(gate) is True
+    for other in ("Transaction is temporarily banned", "temporary failure in name resolution",
+                  "pool_rejection: nonce_taken: the nonce was taken", ""):
+        assert is_tempo_gate_message(other) is False
+    # A rate-limit answer that happens to carry the word "temporarily" is still
+    # turned into the gate's own wording; it was left as it was before.
+    assert _normalize_reject_message("temporarily: SettingWeightsTooFast").startswith(
+        "tempo gate: chain rate-limit rejection")
+
+
+@pytest.mark.parametrize("node_wording", [False, True])
+async def test_nonce_taken_verdict_reaches_the_caller_as_a_pool_rejection(monkeypatch, node_wording):
+    # The real verdict text, produced by the real settlement, handed to the adapter.
+    transport = _banned_transport(_SettlingSubstrate(state_nonce=8), monkeypatch)
+    _, verdict, _ = transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    if node_wording:
+        # Even with the node's own words in it (as this verdict once had).
+        verdict = "Transaction is temporarily banned (1012): " + verdict
+
+    class Settled(FakeTransport):
+        def set_weights(self, *, netuid, uids, weights, version_key):
+            self.set_calls.append((list(uids), list(weights), version_key))
+            return False, verdict, True
+
+    adapter = make_adapter(Settled(view=make_view(4), uid_map={"hk-0": 0}, commit_reveal=True))
+    adapter.refresh()
+    result = await adapter.set_weights({1: 1.0}, version_key=0)
+    assert result.success is False and result.pending_reveal is False
+    assert result.message.startswith(f"{POOL_REJECTION_PREFIX} nonce_taken: ")
+    assert not is_tempo_gate_message(result.message)
+    assert adapter._condemned is True  # the next attempt is judged from a new socket
+
+
+# --------------------------------------------------------------------------------------
+# Settling a signed write by its hash: where the search starts, and what it can say.
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("included_at", [99, 100])
+def test_extrinsic_in_a_block_at_or_below_the_signing_best_head_is_found(monkeypatch, included_at):
+    # The best head the signature saw (100) was on a fork that lost. The canonical
+    # chain then put the extrinsic in block 99 or 100, above the finalized block
+    # (98) it was signed from. A search starting after the best head misses it and
+    # would call a landed commit "nonce taken".
+    substrate = _SettlingSubstrate(state_nonce=8, included_at=included_at)
+    transport = _banned_transport(substrate, monkeypatch)
+    success, message, _ = transport.set_weights(
+        netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert success is True and f"found in finalized block {included_at}" in message
+
+
+def test_extrinsic_included_but_failed_is_its_own_outcome_not_landed_and_not_nonce_taken(monkeypatch):
+    substrate = _SettlingSubstrate(state_nonce=8, included_at=103, executed=False)
+    transport = _banned_transport(substrate, monkeypatch)
+    success, message, _ = transport.set_weights(
+        netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert success is False
+    assert "included in finalized block 103 but its execution failed" in message
+    assert "nothing was written" in message
+    assert _classify_pool_rejection(message) is None  # it was ours: no nonce was "taken"
+
+
+def test_inclusion_with_no_readable_result_stays_unknown(monkeypatch):
+    substrate = _SettlingSubstrate(state_nonce=8, included_at=103, executed=None)
+    transport = _banned_transport(substrate, monkeypatch)
+    with pytest.raises(SubstrateRequestException, match="temporarily banned"):
+        transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+
+
+def test_search_that_cannot_cover_every_block_since_the_signature_stays_unknown(monkeypatch):
+    import vidaio.chain.bittensor_adapter as module
+
+    # Finality is 100 blocks past the signature; only the last 64 are searched, so
+    # "in none of them" would not prove absence. Undecided, never "nonce taken".
+    substrate = _SettlingSubstrate(state_nonce=8, finalized=98 + 100)
+    transport = _banned_transport(substrate, monkeypatch)
+    with pytest.raises(SubstrateRequestException, match="temporarily banned"):
+        transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert len(substrate.searched) == module._BANNED_SETTLE_MAX_BLOCKS
+
+    # At exactly the limit the range is complete and the verdict stands.
+    substrate = _SettlingSubstrate(state_nonce=8, finalized=98 + 64)
+    transport = _banned_transport(substrate, monkeypatch)
+    success, message, _ = transport.set_weights(
+        netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert success is False and "finalized blocks 99..162" in message
+
+
+def test_nonce_past_ours_with_no_new_finalized_block_decides_nothing(monkeypatch):
+    # A node claims the nonce has passed at the very block the signature was made
+    # from. There is no block to search, and an empty search proves nothing.
+    substrate = _SettlingSubstrate(state_nonce=8, finalized=98)
+    transport = _banned_transport(substrate, monkeypatch)
+    with pytest.raises(SubstrateRequestException, match="temporarily banned"):
+        transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert substrate.searched == []
+
+
+def test_signature_record_without_a_finalized_block_is_not_searched_from_a_guess(monkeypatch):
+    substrate = _SettlingSubstrate(state_nonce=8)
+    transport = _banned_transport(substrate, monkeypatch)
+    monkeypatch.delitem(_SIGNED, "finalized_block")
+    with pytest.raises(SubstrateRequestException, match="temporarily banned"):
+        transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert substrate.polls == 0 and substrate.searched == []
+
+
+# -- "outdated" (1010) on the weights path is settled the same way -------------------------
+
+
+def test_outdated_answer_about_a_commit_that_landed_is_settled_as_landed(monkeypatch):
+    # A gateway in front of the node sent the signed bytes twice. The first copy is
+    # in block 103; the node's answer to the second is "outdated". One connection,
+    # no reconnect: this used to be settled as a rejection and the landed commit
+    # abandoned.
+    substrate = _SettlingSubstrate(state_nonce=8, included_at=103)
+    transport = _answering_transport(substrate, monkeypatch, answer="outdated")
+    success, message, commit_reveal = transport.set_weights(
+        netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert success is True and commit_reveal is True
+    assert "found in finalized block 103" in message
+
+
+def test_outdated_answer_with_the_hash_absent_and_the_nonce_passed_is_the_rejection_it_looks_like(
+    monkeypatch,
+):
+    substrate = _SettlingSubstrate(state_nonce=8)
+    transport = _answering_transport(substrate, monkeypatch, answer="outdated")
+    success, message, _ = transport.set_weights(
+        netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert success is False and _classify_pool_rejection(message) == "stale_nonce"
+    assert "Transaction is outdated" in message  # the node's own answer, unchanged
+    assert substrate.searched == [99, 100, 101, 102, 103, 104, 105]
+
+
+def test_outdated_answer_that_finality_has_not_decided_is_unknown_not_a_rejection(monkeypatch):
+    substrate = _SettlingSubstrate(state_nonce=7)  # finalized state has not passed ours
+    transport = _answering_transport(substrate, monkeypatch, answer="outdated")
+    with pytest.raises(OSError, match="could not be settled by its hash") as raised:
+        transport.set_weights(netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert not isinstance(raised.value, ChainViewStale)  # something was signed
+    assert substrate.polls >= 1
+
+
+def test_outdated_answer_about_an_inclusion_that_failed_is_a_definite_no_write(monkeypatch):
+    substrate = _SettlingSubstrate(state_nonce=8, included_at=101, executed=False)
+    transport = _answering_transport(substrate, monkeypatch, answer="outdated")
+    success, message, _ = transport.set_weights(
+        netuid=1, uids=[2], weights=[U16_MAX], version_key=12)
+    assert success is False and "execution failed (name=SettingWeightsTooFast)" in message
+
+
+# --------------------------------------------------------------------------------------
+# Which endpoint a lane is on: leaving a stale primary, saying so, coming back.
+# --------------------------------------------------------------------------------------
+
+
+def _endpoint_adapter(stale, *, fallbacks=(_SECOND,), main=None):
+    """An adapter whose sockets are stale exactly on the endpoints named in `stale`."""
+    dialed = []
+
+    def connect():
+        endpoint = adapter._rotated_config().endpoint
+        dialed.append(endpoint)
+        view = _chain_view(best_age=7200.0, finalized_age=7236.0) if endpoint in stale \
+            else _chain_view()
+        return _DatedTransport(view)
+
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1, endpoint=_PRIMARY,
+                               fallback_endpoints=tuple(fallbacks)),
+        transport=main or _DatedTransport(
+            _chain_view(best_age=7200.0) if _PRIMARY in stale else _chain_view()),
+        connect_transport=connect,
+    )
+    return adapter, dialed
+
+
+def test_signing_lane_probe_leaves_a_stale_primary_for_a_healthy_fallback():
+    # The read lane happens to be current; the signing lane's socket is on a
+    # primary that answers but is two hours behind. The library fails over only
+    # when a connection fails, so a new socket alone would dial the same primary:
+    # thirty probes, thirty refusals, the authority holding with every check green.
+    stale = {_PRIMARY}
+    adapter, dialed = _endpoint_adapter(stale, main=_DatedTransport(_chain_view()))
+    with pytest.raises(ChainViewStale, match="7200.0s old"):
+        adapter.require_fresh_anchor_view()
+    assert dialed == [_PRIMARY]
+    # The very next probe is answered by the fallback.
+    assert adapter.require_fresh_anchor_view().best_age_seconds == 6.0
+    assert dialed == [_PRIMARY, _SECOND]
+    for _ in range(28):
+        adapter.require_fresh_anchor_view()
+    assert dialed == [_PRIMARY, _SECOND]
+    assert adapter.endpoint_status()["anchor"] == {
+        "endpoint": "wss://archive.example.net:443", "index": 1}
+
+
+def test_a_lane_behind_the_choice_follows_it_instead_of_walking_it_back():
+    # Two endpoints, both lanes on the primary, which then falls behind. The read
+    # lane notices first and moves the choice to the fallback. The signing lane is
+    # still on its old primary socket: its own refusal must take it to the
+    # fallback too, not move the choice on again, which with two endpoints is
+    # straight back to the primary that was just left.
+    stale: set[str] = set()
+    main = _DatedTransport(_chain_view())
+    adapter, dialed = _endpoint_adapter(stale, main=main)
+    adapter.require_fresh_anchor_view()
+    assert dialed == [_PRIMARY]
+
+    stale.add(_PRIMARY)
+    behind = _chain_view(best_age=7200.0, finalized_age=7236.0)
+    main.view_result = adapter._anchor_transport.view_result = behind
+    assert adapter.require_fresh_chain_view().best_age_seconds == 6.0
+    assert dialed == [_PRIMARY, _SECOND]
+
+    with pytest.raises(ChainViewStale):
+        adapter.require_fresh_anchor_view()  # the old primary socket
+    assert adapter._rotated_config().endpoint == _SECOND
+    assert adapter.require_fresh_anchor_view().best_age_seconds == 6.0
+    assert dialed == [_PRIMARY, _SECOND, _SECOND]
+
+
+def test_every_connect_logs_the_origin_in_use_and_never_more_than_the_origin(caplog):
+    from vidaio.chain.bittensor_adapter import endpoint_origin_for_log
+
+    assert endpoint_origin_for_log(
+        "wss://user:s3cr3t-k3y@rpc.example.org/v1/s3cr3t-k3y?api_key=s3cr3t-k3y"
+    ) == "wss://rpc.example.org:443"
+    assert endpoint_origin_for_log("ws://127.0.0.1:9944/") == "ws://127.0.0.1:9944"
+    assert endpoint_origin_for_log("finney") == "finney"
+    assert endpoint_origin_for_log("s3cr3t k3y/with?junk") == "unknown"
+    assert endpoint_origin_for_log("") == ""
+
+    with caplog.at_level(logging.INFO):
+        adapter, _ = _endpoint_adapter({_PRIMARY})
+        adapter.require_fresh_chain_view()
+    connects = [r.fields for r in caplog.records if r.getMessage() == "subtensor socket connected"]
+    assert connects == [
+        {"lane": "main", "endpoint": "wss://rpc.example.org:443", "endpoint_index": 0,
+         "primary": True},
+        {"lane": "main", "endpoint": "wss://archive.example.net:443", "endpoint_index": 1,
+         "primary": False},
+    ]
+    assert adapter.endpoint_status() == {
+        "main": {"endpoint": "wss://archive.example.net:443", "index": 1}}
+
+    # A socket that says where it really is (the library failed over while
+    # connecting) is believed over the choice.
+    class Elsewhere(_DatedTransport):
+        def dialed_endpoint(self):
+            return _THIRD + "/path?key=s3cr3t-k3y"
+
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1, endpoint=_PRIMARY,
+                               fallback_endpoints=(_SECOND, _THIRD)),
+        transport=Elsewhere(_chain_view()),
+    )
+    assert adapter.endpoint_status() == {
+        "main": {"endpoint": "wss://third.example.net:443", "index": 2}}
+    assert "s3cr3t" not in caplog.text
+
+
+def test_unanswered_pinned_reads_move_to_a_fallback_only_after_several_in_a_row():
+    import vidaio.chain.bittensor_adapter as module
+
+    unreadable = ChainViewStale("view_unreadable", "could not be read: UnknownBlock")
+    opened = []
+
+    def connect():
+        opened.append(_DatedTransport(_chain_view()))
+        return opened[-1]
+
+    main = _DatedTransport(unreadable)
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1, endpoint=_PRIMARY,
+                               fallback_endpoints=(_SECOND,)),
+        transport=main, connect_transport=connect,
+    )
+    for _ in range(module._UNREADABLE_REFUSALS_BEFORE_ROTATION - 1):
+        with pytest.raises(ChainViewStale):
+            adapter.require_fresh_chain_view()
+        assert adapter._condemned is False and opened == []
+    # One readable answer in between and the count starts again.
+    main.view_result = _chain_view()
+    adapter.require_fresh_chain_view()
+    main.view_result = unreadable
+    for _ in range(module._UNREADABLE_REFUSALS_BEFORE_ROTATION - 1):
+        with pytest.raises(ChainViewStale):
+            adapter.require_fresh_chain_view()
+    assert opened == []
+    # The pool behind this endpoint does not hold together: go to the next one.
+    assert adapter.require_fresh_chain_view().best_age_seconds == 6.0
+    assert len(opened) == 1 and adapter._rotated_config().endpoint == _SECOND
+
+
+def test_primary_is_tried_again_on_a_timer_and_left_again_at_once_if_still_behind():
+    import vidaio.chain.bittensor_adapter as module
+
+    stale = {_PRIMARY}
+    adapter, dialed = _endpoint_adapter(stale)
+    adapter.require_fresh_chain_view()
+    assert dialed == [_SECOND] and adapter._left_primary_at is not None
+    for _ in range(5):  # sticky until the timer: no socket is opened meanwhile
+        adapter.require_fresh_chain_view()
+    assert dialed == [_SECOND]
+
+    # Half an hour later the primary is asked again. It is still behind: the same
+    # check goes straight back to the fallback (no minute of refusals in between).
+    adapter._left_primary_at -= module._PRIMARY_RETURN_SECONDS
+    assert adapter.require_fresh_chain_view().best_age_seconds == 6.0
+    assert dialed == [_SECOND, _PRIMARY, _SECOND]
+    assert adapter._left_primary_at is not None  # and the timer runs again
+
+    # Once it has caught up, the next return stays.
+    stale.clear()
+    adapter._left_primary_at -= module._PRIMARY_RETURN_SECONDS
+    adapter.require_fresh_chain_view()
+    assert dialed[-1] == _PRIMARY and adapter._rotated_config().endpoint == _PRIMARY
+    assert adapter._left_primary_at is None
+    assert adapter.endpoint_status()["main"]["index"] == 0
+
+    # The signing lane comes back the same way, at its own probe.
+    stale.add(_PRIMARY)
+    adapter, dialed = _endpoint_adapter(stale, main=_DatedTransport(_chain_view()))
+    with pytest.raises(ChainViewStale):
+        adapter.require_fresh_anchor_view()
+    adapter.require_fresh_anchor_view()
+    assert dialed == [_PRIMARY, _SECOND]
+    stale.clear()
+    adapter._left_primary_at -= module._PRIMARY_RETURN_SECONDS
+    adapter.require_fresh_anchor_view()
+    assert dialed == [_PRIMARY, _SECOND, _PRIMARY]
+
+
+async def test_signer_that_failed_by_itself_gets_a_new_socket_on_the_same_endpoint():
+    class FailingSigner(AuthorityAnchorTransport):
+        def prepare_authority_anchor(self, *, netuid, payload):
+            raise NothingSigned("signing_failed", "the signer failed: EncodeError")
+
+    dialed = []
+
+    def connect():
+        dialed.append(adapter._rotated_config().endpoint)
+        return FailingSigner()
+
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1, endpoint=_PRIMARY,
+                               fallback_endpoints=(_SECOND,)),
+        transport=FakeTransport(), connect_transport=connect,
+    )
+    for _ in range(3):
+        with pytest.raises(NothingSigned):
+            await adapter.prepare_authority_anchor(b"anchor")
+    assert dialed == [_PRIMARY, _PRIMARY, _PRIMARY]
+
+
+async def test_refused_prepare_moves_the_signing_lane_to_the_fallback_for_the_next_tick():
+    # An indexed epoch is waiting. The signing socket is on a primary that answers
+    # but is behind: the prepare is refused, and the next tick's prepare must be
+    # signed on the fallback, inside the window.
+    dialed = []
+
+    class Prepare(AuthorityAnchorTransport):
+        def __init__(self, endpoint):
+            super().__init__()
+            self.endpoint = endpoint
+
+        def prepare_authority_anchor(self, *, netuid, payload):
+            if self.endpoint == _PRIMARY:
+                raise _stale_view()
+            return super().prepare_authority_anchor(netuid=netuid, payload=payload)
+
+    def connect():
+        dialed.append(adapter._rotated_config().endpoint)
+        return Prepare(dialed[-1])
+
+    adapter = BittensorChainAdapter(
+        BittensorAdapterConfig(validator_hotkey="hk-0", netuid=1, endpoint=_PRIMARY,
+                               fallback_endpoints=(_SECOND,)),
+        transport=FakeTransport(), connect_transport=connect,
+    )
+    with pytest.raises(ChainViewStale):
+        await adapter.prepare_authority_anchor(b"anchor")
+    prepared = await adapter.prepare_authority_anchor(b"anchor")
+    assert prepared["extrinsic_hash"] == _AUTHORITY_TXID
+    assert dialed == [_PRIMARY, _SECOND]

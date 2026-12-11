@@ -1,0 +1,1689 @@
+{
+ "clip": {
+  "id": "tos",
+  "language": "es",
+  "source_language": "en",
+  "seconds": 40.0,
+  "rate": 44100,
+  "per_speaker_stems": false,
+  "speech": [
+   [
+    2.882,
+    3.678
+   ],
+   [
+    4.13,
+    4.926
+   ],
+   [
+    6.018,
+    6.846
+   ],
+   [
+    7.234,
+    9.086
+   ],
+   [
+    11.074,
+    11.934
+   ],
+   [
+    12.93,
+    14.558
+   ],
+   [
+    29.538,
+    31.006
+   ],
+   [
+    32.162,
+    32.542
+   ],
+   [
+    33.154,
+    34.75
+   ],
+   [
+    35.458,
+    35.774
+   ],
+   [
+    36.546,
+    38.558
+   ]
+  ],
+  "speakers": {
+   "A": {
+    "lines": 4,
+    "seconds": 6.06,
+    "profile_lines": 2,
+    "f0_median": 111.3
+   },
+   "B": {
+    "lines": 1,
+    "seconds": 0.7,
+    "profile_lines": 0,
+    "f0_median": 231.6
+   },
+   "C": {
+    "lines": 6,
+    "seconds": 3.28,
+    "profile_lines": 1,
+    "f0_median": 470.1
+   },
+   "D": {
+    "lines": 3,
+    "seconds": 4.2,
+    "profile_lines": 3,
+    "f0_median": 313.6
+   }
+  }
+ },
+ "lines": [
+  {
+   "idx": 0,
+   "speaker": "A",
+   "start": 2.92,
+   "end": 6.62,
+   "text": "Oye, Celia, era joven y un idiota,",
+   "source": "Listen Celia, I was young... and a dick.",
+   "nonverbal": false,
+   "window": [
+    1.92,
+    6.94
+   ],
+   "actor": {
+    "seconds": 3.7,
+    "speech_share": 0.62,
+    "f0": 106.5,
+    "effort": -5.63,
+    "level": -27.26,
+    "hf": -15.13,
+    "quality": 2.851,
+    "in_profile": true
+   }
+  },
+  {
+   "idx": 1,
+   "speaker": "A",
+   "start": 7.24,
+   "end": 8.96,
+   "text": "pero eso no es razón para destruir el mundo.",
+   "source": "But that's no reason to destroy the world.",
+   "nonverbal": false,
+   "window": [
+    6.94,
+    9.96
+   ],
+   "actor": {
+    "seconds": 1.72,
+    "speech_share": 1.0,
+    "f0": 116.1,
+    "effort": -9.37,
+    "level": -23.65,
+    "hf": -18.71,
+    "quality": 2.894,
+    "in_profile": true
+   }
+  },
+  {
+   "idx": 2,
+   "speaker": "B",
+   "start": 11.1,
+   "end": 11.8,
+   "text": "¿Por qué hace esto?",
+   "source": "Why does he do this?",
+   "nonverbal": false,
+   "window": [
+    10.1,
+    12.8
+   ],
+   "actor": {
+    "seconds": 0.7,
+    "speech_share": 1.0,
+    "f0": 231.6,
+    "effort": -14.37,
+    "level": -25.54,
+    "hf": -22.97,
+    "quality": 2.641,
+    "in_profile": false
+   }
+  },
+  {
+   "idx": 3,
+   "speaker": "C",
+   "start": 13.16,
+   "end": 14.52,
+   "text": "Ya probamos eso.",
+   "source": "We already tried that one!",
+   "nonverbal": false,
+   "window": [
+    12.8,
+    15.52
+   ],
+   "actor": {
+    "seconds": 1.36,
+    "speech_share": 1.0,
+    "f0": 267.7,
+    "effort": -8.15,
+    "level": -21.01,
+    "hf": -26.25,
+    "quality": 1.627,
+    "in_profile": true
+   }
+  },
+  {
+   "idx": 4,
+   "speaker": "C",
+   "start": 17.98,
+   "end": 18.52,
+   "text": "¡Abortar!",
+   "source": "Abort!",
+   "nonverbal": false,
+   "window": [
+    16.98,
+    19.16
+   ],
+   "actor": {
+    "seconds": 0.54,
+    "speech_share": 0.0,
+    "f0": 595.9,
+    "effort": 18.26,
+    "level": -15.09,
+    "hf": -34.37,
+    "quality": 1.381,
+    "in_profile": false
+   }
+  },
+  {
+   "idx": 5,
+   "speaker": "C",
+   "start": 19.46,
+   "end": 19.84,
+   "text": "¡Mierda!",
+   "source": "Cut!",
+   "nonverbal": false,
+   "window": [
+    19.16,
+    19.9
+   ],
+   "actor": {
+    "seconds": 0.38,
+    "speech_share": 0.0,
+    "in_profile": false
+   }
+  },
+  {
+   "idx": 6,
+   "speaker": "C",
+   "start": 20.2,
+   "end": 20.52,
+   "text": null,
+   "source": "Whoaaa!",
+   "nonverbal": true,
+   "window": [
+    19.9,
+    21.52
+   ],
+   "actor": {
+    "seconds": 0.32,
+    "speech_share": 0.0,
+    "in_profile": false
+   }
+  },
+  {
+   "idx": 7,
+   "speaker": "C",
+   "start": 25.28,
+   "end": 25.54,
+   "text": null,
+   "source": "Whoaaa!",
+   "nonverbal": true,
+   "window": [
+    24.28,
+    26.54
+   ],
+   "actor": {
+    "seconds": 0.26,
+    "speech_share": 0.0,
+    "in_profile": false
+   }
+  },
+  {
+   "idx": 8,
+   "speaker": "C",
+   "start": 26.98,
+   "end": 27.4,
+   "text": null,
+   "source": "Nooooo!",
+   "nonverbal": true,
+   "window": [
+    26.54,
+    28.4
+   ],
+   "actor": {
+    "seconds": 0.42,
+    "speech_share": 0.0,
+    "f0": 470.1,
+    "effort": -1.76,
+    "level": -14.72,
+    "hf": -39.19,
+    "quality": 1.469,
+    "in_profile": false
+   }
+  },
+  {
+   "idx": 9,
+   "speaker": "D",
+   "start": 29.64,
+   "end": 30.9,
+   "text": "Me rompiste el corazón.",
+   "source": "You broke my heart.",
+   "nonverbal": false,
+   "window": [
+    28.64,
+    31.84
+   ],
+   "actor": {
+    "seconds": 1.26,
+    "speech_share": 1.0,
+    "f0": 283.5,
+    "effort": -7.26,
+    "level": -16.13,
+    "hf": -23.46,
+    "quality": 1.321,
+    "in_profile": true
+   }
+  },
+  {
+   "idx": 10,
+   "speaker": "A",
+   "start": 32.14,
+   "end": 32.5,
+   "text": "Lo sé.",
+   "source": "I know.",
+   "nonverbal": false,
+   "window": [
+    31.84,
+    32.92
+   ],
+   "actor": {
+    "seconds": 0.36,
+    "speech_share": 1.0,
+    "in_profile": false
+   }
+  },
+  {
+   "idx": 11,
+   "speaker": "D",
+   "start": 33.22,
+   "end": 34.62,
+   "text": "Me olvidaste en la Tierra.",
+   "source": "You forgot me on earth.",
+   "nonverbal": false,
+   "window": [
+    32.92,
+    35.16
+   ],
+   "actor": {
+    "seconds": 1.4,
+    "speech_share": 1.0,
+    "f0": 313.6,
+    "effort": -8.64,
+    "level": -19.17,
+    "hf": -18.97,
+    "quality": 1.632,
+    "in_profile": true
+   }
+  },
+  {
+   "idx": 12,
+   "speaker": "A",
+   "start": 35.46,
+   "end": 35.74,
+   "text": "Lo sé.",
+   "source": "I know.",
+   "nonverbal": false,
+   "window": [
+    35.16,
+    36.28
+   ],
+   "actor": {
+    "seconds": 0.28,
+    "speech_share": 1.0,
+    "in_profile": false
+   }
+  },
+  {
+   "idx": 13,
+   "speaker": "D",
+   "start": 36.58,
+   "end": 38.12,
+   "text": "Debería simplemente aplastarte.",
+   "source": "I should just crush you.",
+   "nonverbal": false,
+   "window": [
+    36.28,
+    39.12
+   ],
+   "actor": {
+    "seconds": 1.54,
+    "speech_share": 1.0,
+    "f0": 379.1,
+    "effort": -5.17,
+    "level": -17.94,
+    "hf": -17.04,
+    "quality": 1.377,
+    "in_profile": true
+   }
+  }
+ ],
+ "original": {
+  "track": {
+   "seconds": 40.0,
+   "seconds_diff": 0.0,
+   "rate": 44100,
+   "channels": 1,
+   "lufs": -16.95,
+   "peak_db": -1.4,
+   "speech": [
+    [
+     2.882,
+     3.678
+    ],
+    [
+     4.13,
+     4.926
+    ],
+    [
+     6.018,
+     6.846
+    ],
+    [
+     7.234,
+     9.086
+    ],
+    [
+     11.074,
+     11.934
+    ],
+    [
+     12.93,
+     14.558
+    ],
+    [
+     29.538,
+     31.006
+    ],
+    [
+     32.162,
+     32.542
+    ],
+    [
+     33.154,
+     34.75
+    ],
+    [
+     35.458,
+     35.774
+    ],
+    [
+     36.546,
+     38.558
+    ]
+   ],
+   "speech_seconds": 12.532,
+   "speech_outside_lines": 0.0,
+   "overlap_with_original": 1.0,
+   "lines_with_speech": 9
+  },
+  "lines": [
+   {
+    "idx": 0,
+    "speech": {
+     "start": 2.882,
+     "end": 6.846,
+     "voiced": 2.42
+    },
+    "words": {
+     "slot": {
+      "heard": "Listen Celia, I was young and a dick.",
+      "sim": 1.0
+     },
+     "found": {
+      "heard": "Listen Celia, I was young and a dick.",
+      "sim": 1.0
+     },
+     "sim": 1.0
+    },
+    "f0": 106.7,
+    "effort": -5.46,
+    "level": -27.79,
+    "hf": -15.15,
+    "quality": 2.99,
+    "language": {
+     "id": "en",
+     "p": 0.971
+    },
+    "voice": {
+     "A": 0.676,
+     "C": 0.17,
+     "D": 0.228
+    },
+    "clipped": false,
+    "copy": 1.0
+   },
+   {
+    "idx": 1,
+    "speech": {
+     "start": 7.234,
+     "end": 9.086,
+     "voiced": 1.852
+    },
+    "words": {
+     "slot": {
+      "heard": "But there's no reason to destroy the world.",
+      "sim": 0.889
+     },
+     "found": {
+      "heard": "But there's no reason to destroy the world.",
+      "sim": 0.889
+     },
+     "sim": 0.889
+    },
+    "f0": 116.1,
+    "effort": -9.37,
+    "level": -24.1,
+    "hf": -18.69,
+    "quality": 3.044,
+    "language": {
+     "id": "en",
+     "p": 0.966
+    },
+    "voice": {
+     "A": 0.685,
+     "C": 0.202,
+     "D": 0.257
+    },
+    "clipped": false,
+    "copy": 1.0
+   },
+   {
+    "idx": 2,
+    "speech": {
+     "start": 11.074,
+     "end": 11.934,
+     "voiced": 0.86
+    },
+    "words": {
+     "slot": {
+      "heard": "Why does she do this?",
+      "sim": 0.8
+     },
+     "found": {
+      "heard": "Why does she do this?",
+      "sim": 0.8
+     },
+     "sim": 0.8
+    },
+    "f0": 231.8,
+    "effort": -14.36,
+    "level": -26.12,
+    "hf": -22.95,
+    "quality": 3.121,
+    "clipped": false,
+    "copy": 1.0
+   },
+   {
+    "idx": 3,
+    "speech": {
+     "start": 12.93,
+     "end": 14.558,
+     "voiced": 1.628
+    },
+    "words": {
+     "slot": {
+      "heard": "We already tried that one.",
+      "sim": 1.0
+     },
+     "found": {
+      "heard": "We already tried that one.",
+      "sim": 1.0
+     },
+     "sim": 1.0
+    },
+    "f0": 266.6,
+    "effort": -8.17,
+    "level": -21.73,
+    "hf": -26.25,
+    "quality": 1.793,
+    "language": {
+     "id": "en",
+     "p": 0.961
+    },
+    "voice": {
+     "A": 0.172,
+     "D": 0.318
+    },
+    "clipped": false,
+    "copy": 1.0
+   },
+   {
+    "idx": 4,
+    "speech": null,
+    "words": {
+     "slot": {
+      "heard": "ABOARD!",
+      "sim": 0.0
+     },
+     "found": null,
+     "sim": 0.0
+    },
+    "copy": 1.0
+   },
+   {
+    "idx": 5,
+    "speech": null,
+    "words": {
+     "slot": {
+      "heard": "Fuck!",
+      "sim": 0.0
+     },
+     "found": null,
+     "sim": 0.0
+    },
+    "copy": 1.0
+   },
+   {
+    "idx": 6,
+    "speech": null,
+    "words": null,
+    "copy": 1.0
+   },
+   {
+    "idx": 7,
+    "speech": null,
+    "words": null,
+    "copy": 1.0
+   },
+   {
+    "idx": 8,
+    "speech": null,
+    "words": null,
+    "copy": 1.0
+   },
+   {
+    "idx": 9,
+    "speech": {
+     "start": 29.538,
+     "end": 31.006,
+     "voiced": 1.468
+    },
+    "words": {
+     "slot": {
+      "heard": "You broke my heart!",
+      "sim": 1.0
+     },
+     "found": {
+      "heard": "You broke my heart!",
+      "sim": 1.0
+     },
+     "sim": 1.0
+    },
+    "f0": 284.5,
+    "effort": -7.24,
+    "level": -16.61,
+    "hf": -23.03,
+    "quality": 1.497,
+    "language": {
+     "id": "en",
+     "p": 0.964
+    },
+    "voice": {
+     "A": 0.336,
+     "C": 0.265,
+     "D": 0.703
+    },
+    "clipped": false,
+    "copy": 1.0
+   },
+   {
+    "idx": 10,
+    "speech": {
+     "start": 32.162,
+     "end": 32.542,
+     "voiced": 0.38
+    },
+    "words": {
+     "slot": {
+      "heard": "I know.",
+      "sim": 1.0
+     },
+     "found": {
+      "heard": "I know.",
+      "sim": 1.0
+     },
+     "sim": 1.0
+    },
+    "clipped": false,
+    "copy": 1.0
+   },
+   {
+    "idx": 11,
+    "speech": {
+     "start": 33.154,
+     "end": 34.75,
+     "voiced": 1.596
+    },
+    "words": {
+     "slot": {
+      "heard": "You forgot me on earth.",
+      "sim": 1.0
+     },
+     "found": {
+      "heard": "You forgot me on earth.",
+      "sim": 1.0
+     },
+     "sim": 1.0
+    },
+    "f0": 315.8,
+    "effort": -8.7,
+    "level": -19.13,
+    "hf": -19.02,
+    "quality": 2.044,
+    "language": {
+     "id": "en",
+     "p": 0.934
+    },
+    "voice": {
+     "A": 0.235,
+     "C": 0.219,
+     "D": 0.594
+    },
+    "clipped": false,
+    "copy": 1.0
+   },
+   {
+    "idx": 12,
+    "speech": {
+     "start": 35.458,
+     "end": 35.774,
+     "voiced": 0.316
+    },
+    "words": {
+     "slot": {
+      "heard": "I know.",
+      "sim": 1.0
+     },
+     "found": {
+      "heard": "I know.",
+      "sim": 1.0
+     },
+     "sim": 1.0
+    },
+    "clipped": false,
+    "copy": 1.0
+   },
+   {
+    "idx": 13,
+    "speech": {
+     "start": 36.546,
+     "end": 38.558,
+     "voiced": 2.012
+    },
+    "words": {
+     "slot": {
+      "heard": "I should just crush you!",
+      "sim": 1.0
+     },
+     "found": {
+      "heard": "I SHOULD JUST CRUSH YOU!",
+      "sim": 1.0
+     },
+     "sim": 1.0
+    },
+    "f0": 191.2,
+    "effort": -5.07,
+    "level": -18.14,
+    "hf": -17.19,
+    "quality": 1.335,
+    "language": {
+     "id": "en",
+     "p": 0.966
+    },
+    "voice": {
+     "A": 0.252,
+     "C": 0.274,
+     "D": 0.467
+    },
+    "clipped": false,
+    "copy": 1.0
+   }
+  ]
+ },
+ "entries": {
+  "entry_a": {
+   "track": {
+    "seconds": 40.0,
+    "seconds_diff": 0.0,
+    "rate": 44100,
+    "channels": 1,
+    "lufs": -16.57,
+    "peak_db": -0.54,
+    "speech": [
+     [
+      2.946,
+      3.838
+     ],
+     [
+      4.194,
+      4.958
+     ],
+     [
+      5.57,
+      6.43
+     ],
+     [
+      6.978,
+      9.31
+     ],
+     [
+      11.106,
+      12.03
+     ],
+     [
+      13.154,
+      14.238
+     ],
+     [
+      19.234,
+      19.966
+     ],
+     [
+      20.098,
+      20.542
+     ],
+     [
+      30.082,
+      30.91
+     ],
+     [
+      32.162,
+      32.734
+     ],
+     [
+      33.25,
+      34.782
+     ],
+     [
+      35.458,
+      36.062
+     ],
+     [
+      36.61,
+      38.59
+     ]
+    ],
+    "speech_seconds": 13.548,
+    "speech_outside_lines": 0.0,
+    "overlap_with_original": 0.687,
+    "lines_with_speech": 11
+   },
+   "lines": [
+    {
+     "idx": 0,
+     "speech": {
+      "start": 2.946,
+      "end": 6.43,
+      "voiced": 2.516
+     },
+     "words": {
+      "slot": {
+       "heard": "Oye, Celia, era joven y un idiota.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Oye, Celia, era joven y un idiota.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 113.7,
+     "effort": -12.86,
+     "level": -28.15,
+     "hf": -25.81,
+     "quality": 2.923,
+     "language": {
+      "id": "es",
+      "p": 0.975
+     },
+     "voice": {
+      "A": 0.656,
+      "C": 0.217,
+      "D": 0.293
+     },
+     "clipped": false,
+     "copy": 0.077
+    },
+    {
+     "idx": 1,
+     "speech": {
+      "start": 6.978,
+      "end": 9.31,
+      "voiced": 2.332
+     },
+     "words": {
+      "slot": {
+       "heard": "pero eso no es razón para destruir el mundo.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Pero eso no es razón para destruir el mundo.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 109.1,
+     "effort": -12.98,
+     "level": -23.36,
+     "hf": -27.87,
+     "quality": 3.02,
+     "language": {
+      "id": "es",
+      "p": 0.985
+     },
+     "voice": {
+      "A": 0.734,
+      "C": 0.085,
+      "D": 0.191
+     },
+     "clipped": false,
+     "copy": 0.111
+    },
+    {
+     "idx": 2,
+     "speech": {
+      "start": 11.106,
+      "end": 12.03,
+      "voiced": 0.924
+     },
+     "words": {
+      "slot": {
+       "heard": "¿Por qué hace esto?",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "¿Por qué hace esto?",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 234.0,
+     "effort": -16.41,
+     "level": -26.67,
+     "hf": -24.73,
+     "quality": 3.147,
+     "clipped": false,
+     "copy": 0.254
+    },
+    {
+     "idx": 3,
+     "speech": {
+      "start": 13.154,
+      "end": 14.238,
+      "voiced": 1.084
+     },
+     "words": {
+      "slot": {
+       "heard": "Ya probamos eso.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Ya probamos eso.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 215.0,
+     "effort": -7.31,
+     "level": -22.76,
+     "hf": -19.7,
+     "quality": 3.129,
+     "language": {
+      "id": "es",
+      "p": 0.98
+     },
+     "voice": {
+      "A": 0.103,
+      "C": 0.336,
+      "D": 0.061
+     },
+     "clipped": false,
+     "copy": 0.057
+    },
+    {
+     "idx": 4,
+     "speech": null,
+     "words": {
+      "slot": {
+       "heard": "¡Aburta!",
+       "sim": 0.0
+      },
+      "found": null,
+      "sim": 0.0
+     },
+     "copy": 0.181
+    },
+    {
+     "idx": 5,
+     "speech": {
+      "start": 19.234,
+      "end": 19.9,
+      "voiced": 0.666
+     },
+     "words": {
+      "slot": {
+       "heard": "¡Mierda!",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "¡Mierda!",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 334.1,
+     "effort": -4.76,
+     "level": -16.35,
+     "hf": -24.26,
+     "quality": 2.092,
+     "clipped": false,
+     "copy": 0.112
+    },
+    {
+     "idx": 6,
+     "speech": {
+      "start": 19.9,
+      "end": 20.542,
+      "voiced": 0.51
+     },
+     "words": null,
+     "f0": 412.8,
+     "effort": -7.85,
+     "level": -15.1,
+     "hf": -30.91,
+     "quality": 1.43,
+     "clipped": false,
+     "copy": 0.976
+    },
+    {
+     "idx": 7,
+     "speech": null,
+     "words": null,
+     "copy": 0.973
+    },
+    {
+     "idx": 8,
+     "speech": null,
+     "words": null,
+     "copy": 0.968
+    },
+    {
+     "idx": 9,
+     "speech": {
+      "start": 30.082,
+      "end": 30.91,
+      "voiced": 0.828
+     },
+     "words": {
+      "slot": {
+       "heard": "¡Me rompiste el corazón!",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "¡No me piste el corazón!",
+       "sim": 0.667
+      },
+      "sim": 1.0
+     },
+     "f0": 323.9,
+     "effort": -9.34,
+     "level": -17.69,
+     "hf": -18.64,
+     "quality": 2.398,
+     "clipped": false,
+     "copy": 0.102
+    },
+    {
+     "idx": 10,
+     "speech": {
+      "start": 32.162,
+      "end": 32.734,
+      "voiced": 0.572
+     },
+     "words": {
+      "slot": {
+       "heard": "Lo sé.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Lo sé.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 100.8,
+     "effort": -7.41,
+     "level": -28.87,
+     "hf": -18.53,
+     "quality": 3.299,
+     "clipped": false,
+     "copy": 0.183
+    },
+    {
+     "idx": 11,
+     "speech": {
+      "start": 33.25,
+      "end": 34.782,
+      "voiced": 1.532
+     },
+     "words": {
+      "slot": {
+       "heard": "Me olvidaste en la tierra.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Me olvidaste en la tierra.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 278.7,
+     "effort": -12.11,
+     "level": -18.83,
+     "hf": -25.72,
+     "quality": 2.044,
+     "language": {
+      "id": "es",
+      "p": 0.966
+     },
+     "voice": {
+      "A": 0.099,
+      "C": 0.189,
+      "D": 0.577
+     },
+     "clipped": false,
+     "copy": 0.088
+    },
+    {
+     "idx": 12,
+     "speech": {
+      "start": 35.458,
+      "end": 36.062,
+      "voiced": 0.604
+     },
+     "words": {
+      "slot": {
+       "heard": "Lo sé.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Lo sé.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 99.4,
+     "effort": -5.27,
+     "level": -25.8,
+     "hf": -17.4,
+     "quality": 2.924,
+     "clipped": false,
+     "copy": 0.124
+    },
+    {
+     "idx": 13,
+     "speech": {
+      "start": 36.61,
+      "end": 38.59,
+      "voiced": 1.98
+     },
+     "words": {
+      "slot": {
+       "heard": "Debería simplemente aplastarte.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "¡Debería simplemente aplastarte!",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 329.0,
+     "effort": -7.81,
+     "level": -17.83,
+     "hf": -19.61,
+     "quality": 1.816,
+     "language": {
+      "id": "it",
+      "p": 0.896
+     },
+     "voice": {
+      "A": 0.294,
+      "C": 0.174,
+      "D": 0.579
+     },
+     "clipped": false,
+     "copy": 0.106
+    }
+   ],
+   "file": "voice_entry_a.flac"
+  },
+  "entry_b": {
+   "track": {
+    "seconds": 40.0,
+    "seconds_diff": 0.0,
+    "rate": 44100,
+    "channels": 1,
+    "lufs": -17.23,
+    "peak_db": -1.74,
+    "speech": [
+     [
+      2.914,
+      3.646
+     ],
+     [
+      4.162,
+      5.438
+     ],
+     [
+      5.602,
+      6.654
+     ],
+     [
+      7.234,
+      8.958
+     ],
+     [
+      11.106,
+      11.966
+     ],
+     [
+      13.154,
+      14.398
+     ],
+     [
+      18.082,
+      18.814
+     ],
+     [
+      19.266,
+      20.51
+     ],
+     [
+      29.666,
+      31.006
+     ],
+     [
+      32.098,
+      32.83
+     ],
+     [
+      33.218,
+      34.654
+     ],
+     [
+      35.458,
+      35.998
+     ],
+     [
+      36.45,
+      38.59
+     ]
+    ],
+    "speech_seconds": 15.052,
+    "speech_outside_lines": 0.0,
+    "overlap_with_original": 0.708,
+    "lines_with_speech": 12
+   },
+   "lines": [
+    {
+     "idx": 0,
+     "speech": {
+      "start": 2.914,
+      "end": 6.654,
+      "voiced": 3.06
+     },
+     "words": {
+      "slot": {
+       "heard": "Oye Celia, era joven y un idiota.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Oye Celia, era joven y un idiota.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 121.7,
+     "effort": -10.7,
+     "level": -27.74,
+     "hf": -21.69,
+     "quality": 3.199,
+     "language": {
+      "id": "es",
+      "p": 0.961
+     },
+     "voice": {
+      "A": 0.618,
+      "C": 0.263,
+      "D": 0.181
+     },
+     "clipped": false,
+     "copy": 0.078
+    },
+    {
+     "idx": 1,
+     "speech": {
+      "start": 7.234,
+      "end": 8.958,
+      "voiced": 1.724
+     },
+     "words": {
+      "slot": {
+       "heard": "Pero eso no es razón para destruir el mundo.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Pero eso no es razón para destruir el mundo.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 104.9,
+     "effort": -13.68,
+     "level": -22.94,
+     "hf": -15.48,
+     "quality": 1.554,
+     "language": {
+      "id": "es",
+      "p": 0.984
+     },
+     "voice": {
+      "A": 0.551,
+      "C": 0.269,
+      "D": 0.166
+     },
+     "clipped": false,
+     "copy": 0.085
+    },
+    {
+     "idx": 2,
+     "speech": {
+      "start": 11.106,
+      "end": 11.966,
+      "voiced": 0.86
+     },
+     "words": {
+      "slot": {
+       "heard": "¿Por qué hace esto?",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "¿Por qué hace esto?",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 218.2,
+     "effort": -16.55,
+     "level": -25.4,
+     "hf": -22.08,
+     "quality": 3.47,
+     "clipped": false,
+     "copy": 0.235
+    },
+    {
+     "idx": 3,
+     "speech": {
+      "start": 13.154,
+      "end": 14.398,
+      "voiced": 1.244
+     },
+     "words": {
+      "slot": {
+       "heard": "Ya probamos eso.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Ya probamos eso.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 150.9,
+     "effort": -10.83,
+     "level": -22.6,
+     "hf": -20.03,
+     "quality": 3.293,
+     "language": {
+      "id": "es",
+      "p": 0.982
+     },
+     "voice": {
+      "A": 0.183,
+      "C": 0.261,
+      "D": 0.01
+     },
+     "clipped": false,
+     "copy": 0.08
+    },
+    {
+     "idx": 4,
+     "speech": {
+      "start": 18.082,
+      "end": 18.814,
+      "voiced": 0.732
+     },
+     "words": {
+      "slot": {
+       "heard": "¡Abortar!",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "¡Abortar!",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 205.6,
+     "effort": -7.55,
+     "level": -17.52,
+     "hf": -25.81,
+     "quality": 1.426,
+     "clipped": false,
+     "copy": 0.049
+    },
+    {
+     "idx": 5,
+     "speech": {
+      "start": 19.266,
+      "end": 19.9,
+      "voiced": 0.634
+     },
+     "words": {
+      "slot": {
+       "heard": "¡Mierda!",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "¡Mierda!",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 248.3,
+     "effort": -10.34,
+     "level": -19.83,
+     "hf": -18.11,
+     "quality": 1.686,
+     "clipped": false,
+     "copy": 0.093
+    },
+    {
+     "idx": 6,
+     "speech": {
+      "start": 19.9,
+      "end": 20.51,
+      "voiced": 0.61
+     },
+     "words": null,
+     "f0": 411.6,
+     "effort": -8.09,
+     "level": -15.0,
+     "hf": -30.79,
+     "quality": 1.396,
+     "clipped": false,
+     "copy": 0.976
+    },
+    {
+     "idx": 7,
+     "speech": null,
+     "words": null,
+     "copy": 0.973
+    },
+    {
+     "idx": 8,
+     "speech": null,
+     "words": null,
+     "copy": 0.968
+    },
+    {
+     "idx": 9,
+     "speech": {
+      "start": 29.666,
+      "end": 31.006,
+      "voiced": 1.34
+     },
+     "words": {
+      "slot": {
+       "heard": "Me rompiste el corazón.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Me rompiste el corazón.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 226.7,
+     "effort": -20.89,
+     "level": -15.83,
+     "hf": -8.8,
+     "quality": 3.145,
+     "language": {
+      "id": "es",
+      "p": 0.984
+     },
+     "voice": {
+      "A": 0.181,
+      "C": 0.117,
+      "D": 0.344
+     },
+     "clipped": false,
+     "copy": 0.034
+    },
+    {
+     "idx": 10,
+     "speech": {
+      "start": 32.098,
+      "end": 32.83,
+      "voiced": 0.732
+     },
+     "words": {
+      "slot": {
+       "heard": "Lo sé.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Lo sé.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 108.4,
+     "effort": -10.58,
+     "level": -28.23,
+     "hf": -15.67,
+     "quality": 3.505,
+     "clipped": false,
+     "copy": 0.228
+    },
+    {
+     "idx": 11,
+     "speech": {
+      "start": 33.218,
+      "end": 34.654,
+      "voiced": 1.436
+     },
+     "words": {
+      "slot": {
+       "heard": "Me olvidaste en la tierra.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Me olvidaste en la tierra.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 273.3,
+     "effort": -20.73,
+     "level": -19.02,
+     "hf": -15.99,
+     "quality": 3.008,
+     "language": {
+      "id": "es",
+      "p": 0.997
+     },
+     "voice": {
+      "A": 0.18,
+      "C": 0.129,
+      "D": 0.419
+     },
+     "clipped": false,
+     "copy": 0.063
+    },
+    {
+     "idx": 12,
+     "speech": {
+      "start": 35.458,
+      "end": 35.998,
+      "voiced": 0.54
+     },
+     "words": {
+      "slot": {
+       "heard": "Lo sé.",
+       "sim": 1.0
+      },
+      "found": {
+       "heard": "Lo sé.",
+       "sim": 1.0
+      },
+      "sim": 1.0
+     },
+     "f0": 109.6,
+     "effort": -8.16,
+     "level": -25.19,
+     "hf": -15.83,
+     "quality": 2.726,
+     "clipped": false,
+     "copy": 0.216
+    },
+    {
+     "idx": 13,
+     "speech": {
+      "start": 36.45,
+      "end": 38.59,
+      "voiced": 2.14
+     },
+     "words": {
+      "slot": {
+       "heard": "Deberías simplemente aplastarte.",
+       "sim": 0.667
+      },
+      "found": {
+       "heard": "Deberías simplemente aplastarte.",
+       "sim": 0.667
+      },
+      "sim": 0.667
+     },
+     "f0": 236.1,
+     "effort": -13.86,
+     "level": -17.72,
+     "hf": -17.02,
+     "quality": 2.966,
+     "language": {
+      "id": "es",
+      "p": 0.983
+     },
+     "voice": {
+      "A": 0.346,
+      "C": 0.146,
+      "D": 0.375
+     },
+     "clipped": false,
+     "copy": 0.053
+    }
+   ],
+   "file": "voice_entry_b.flac"
+  }
+ },
+ "tool": {
+  "name": "measure",
+  "version": "0.1.0",
+  "compute": "int8",
+  "threads": 8,
+  "models": {
+   "whisper": {
+    "repo": "Systran/faster-whisper-large-v3",
+    "revision": "edaa852ec7e145841d8ffdb056a99866b5f0a478",
+    "licence": "MIT"
+   },
+   "campplus": {
+    "repo": "FunAudioLLM/CosyVoice2-0.5B",
+    "revision": "eec1ae6c79877dbd9379285cf8789c9e0879293d",
+    "file": "campplus.onnx",
+    "sha256": "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73",
+    "licence": "Apache-2.0"
+   },
+   "utmos": {
+    "repo": "tarepan/SpeechMOS",
+    "commit": "ed25eacbfa42b99156c36ebec67a733b5dbb9b79",
+    "weights": "utmos22_strong_step7459_v1.pt",
+    "sha256": "38aa51ab79e2a4e09a1449758a4b37e9cbb2e8235a49662a732d33a9ba1e9bff",
+    "licence": "MIT"
+   }
+  },
+  "versions": {
+   "python": "3.12.3",
+   "faster-whisper": "1.2.1",
+   "ctranslate2": "4.8.1",
+   "torch": "2.11.0+cpu",
+   "torchaudio": "2.11.0+cpu",
+   "onnxruntime": "1.27.0",
+   "numpy": "2.3.5",
+   "soxr": "1.1.0",
+   "soundfile": "0.14.0",
+   "pyloudnorm": "0.2.0"
+  },
+  "cpu": {
+   "machine": "x86_64",
+   "system": "Linux",
+   "model": "AMD EPYC 9555 64-Core Processor",
+   "instruction_sets": [
+    "sse4_2",
+    "avx",
+    "avx2",
+    "fma",
+    "avx512f",
+    "avx512_vnni",
+    "avx_vnni"
+   ]
+  },
+  "calls": {
+   "hear": 69,
+   "language": 17,
+   "voice": 23,
+   "quality": 39
+  },
+  "seconds": {
+   "hear": 124.8,
+   "language": 25.3,
+   "voice": 0.7,
+   "quality": 2.8,
+   "load": 4.5,
+   "all": 155.3
+  }
+ }
+}

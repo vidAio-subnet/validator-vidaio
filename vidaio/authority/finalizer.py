@@ -41,7 +41,7 @@ from vidaio.audit.store import (
     backend_key,
     set_member_key,
 )
-from vidaio.competition.economic_result import derive_competition_result
+from vidaio.competition.economic_result import ListeningEvidence, derive_competition_result
 from vidaio.epoch.log import (
     AuditFileKind,
     AuditFileRef,
@@ -655,6 +655,7 @@ class EpochFinalizer:
         prior_reward_window_state: RewardWindowState | None = None,
         competition_packet_scores: Mapping[str, float] | None = None,
         window_source_result: CompetitionResult | None = None,
+        competition_listening: ListeningEvidence | None = None,
     ) -> EpochLog:
         """Assemble (and validate) the `EpochLog` — the pure core of `finalize`.
 
@@ -686,6 +687,7 @@ class EpochFinalizer:
             derived_result = derive_competition_result(
                 audit_manifest.competition_input,
                 competition_packet_scores,
+                competition_listening,
             )
             if derived_result != competition_result:
                 raise EpochLogInvalid(
@@ -1062,6 +1064,7 @@ class EpochFinalizer:
         prior_reward_window_state: RewardWindowState | None = None,
         competition_packet_scores: Mapping[str, float] | None = None,
         window_source_result: CompetitionResult | None = None,
+        competition_listening: ListeningEvidence | None = None,
     ) -> FinalizedEpoch:
         """Produce + publish the epoch log; return its pointer (key + digests).
 
@@ -1113,6 +1116,7 @@ class EpochFinalizer:
             prior_reward_window_state=prior_reward_window_state,
             competition_packet_scores=competition_packet_scores,
             window_source_result=window_source_result,
+            competition_listening=competition_listening,
         )
         # A CROWN starts real earnings in this very log.  Its exact winning source
         # archive must therefore already be readable through the same keyless view

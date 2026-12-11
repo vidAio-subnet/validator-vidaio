@@ -1,0 +1,13 @@
+# The versions the sample's measures were made with (Python 3.12, Linux x86-64).
+# CPU builds of torch and torchaudio come from PyTorch's own index.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.11.0+cpu
+torchaudio==2.11.0+cpu
+faster-whisper==1.2.1
+ctranslate2==4.8.1
+onnxruntime==1.27.0
+huggingface-hub==1.27.0
+numpy==2.3.5
+soundfile==0.14.0
+soxr==1.1.0
+pyloudnorm==0.2.0

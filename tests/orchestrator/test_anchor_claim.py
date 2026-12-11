@@ -577,3 +577,50 @@ async def test_the_control_api_reports_409_and_exposes_the_claim(
         assert (
             await client.post(f"/competitions/{cid}/anchor/release", json={})
         ).status_code == 401
+
+
+class RefusingSignerChain(RecordingChain):
+    """The chain adapter's signer refuses before signing: nothing is sent."""
+
+    async def anchor_commitment(self, payload: bytes) -> str:
+        from vidaio.chain.signing_guard import ChainViewStale
+
+        self.anchor_calls.append(bytes(payload))
+        raise ChainViewStale("best_head_stale", "best head 9012345 is 312.4s old (limit 60s)")
+
+
+async def test_signer_refusal_is_a_definite_no_write_and_leaves_no_claim(
+    orchestrator_factory, fixture_repos, monkeypatch
+):
+    """A refusal used to be read as a lost response: the receipt wait timed out and
+    the claim stayed open, so every later attempt was read-only until an operator
+    released it. Nothing was signed, so there is nothing to wait for or protect."""
+    from vidaio.chain.signing_guard import ChainViewStale
+    from vidaio.competition.orchestrator import service as orchestrator_service
+
+    async def no_receipt_wait(*args, **kwargs):
+        pytest.fail("no receipt can exist for a write that was never signed")
+
+    chain = RefusingSignerChain()
+    orch, cid = _make(orchestrator_factory, fixture_repos, chain)
+    monkeypatch.setattr(
+        orchestrator_service, "wait_for_finalized_commitment_receipt", no_receipt_wait
+    )
+    for _ in range(2):  # a second attempt is a fresh write attempt, not read-only
+        with pytest.raises(ChainViewStale):
+            await orch.anchor_competition(
+                cid, baseline_image_digest=BASELINE_IMAGE_DIGEST,
+                reward_param_digest=REWARD_A, now=T0,
+            )
+        assert pers.open_anchor_claim(orch.conn, cid) is None
+    assert len(chain.anchor_calls) == 2
+    assert repo.get_competition(orch.conn, cid).commitment_root is None
+    monkeypatch.undo()
+
+    healthy = RecordingChain()
+    orch.chain = healthy
+    result = await orch.anchor_competition(
+        cid, baseline_image_digest=BASELINE_IMAGE_DIGEST,
+        reward_param_digest=REWARD_A, now=T0,
+    )
+    assert result.recorded is True and len(healthy.anchor_calls) == 1

@@ -69,8 +69,23 @@ def precheck_applicable(
         raise CompetitionEvidenceError(
             "competition input applied_at must equal the epoch close-block time"
         )
+    if evidence.manifest is not None:
+        from vidaio.competition import listening as rounds
+        from vidaio.competition.listening_evidence import manifest_binding_problems
+
+        plan = (
+            None
+            if evidence.listening is None or evidence.listening.plan is None
+            else rounds.load_plan(evidence.listening.plan)
+        )
+        problems = manifest_binding_problems(evidence.manifest, evidence.competition_input, plan)
+        if problems:
+            raise CompetitionEvidenceError(
+                "competition input's listening round is not its anchored manifest's: "
+                + "; ".join(problems)
+            )
     derived = derive_competition_result(
-        evidence.competition_input, evidence.packet_scores
+        evidence.competition_input, evidence.packet_scores, evidence.listening
     )
     if derived != result:
         raise CompetitionEvidenceError(

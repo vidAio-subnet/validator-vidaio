@@ -37,7 +37,18 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
 def _contenders_json(result: CompetitionResult) -> str:
     return json.dumps(
         [
-            {"hotkey": contender.hotkey, "uid": contender.uid, "score": contender.score}
+            {
+                "hotkey": contender.hotkey,
+                "uid": contender.uid,
+                "score": contender.score,
+                # only on a result a listening round placed: every other row keeps
+                # its bytes
+                **(
+                    {}
+                    if contender.listening_place is None
+                    else {"listening_place": contender.listening_place}
+                ),
+            }
             for contender in result.contenders
         ],
         sort_keys=True,
@@ -56,6 +67,11 @@ def _result_from_row(row: sqlite3.Row) -> CompetitionResult:
                 hotkey=contender["hotkey"],
                 uid=int(contender["uid"]),
                 score=float(contender["score"]),
+                listening_place=(
+                    None
+                    if contender.get("listening_place") is None
+                    else int(contender["listening_place"])
+                ),
             )
             for contender in json.loads(row["contenders_json"])
         ),

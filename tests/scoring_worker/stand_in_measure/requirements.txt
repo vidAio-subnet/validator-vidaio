@@ -1,0 +1,4 @@
+# The stand-in's "pinned packages" (Python 0.0): tests/scoring_worker/dubbing_support.py
+# writes this file again, for the interpreter the test runs in, in the copy it makes.
+numpy==0.0.0
+pydantic==0.0.0

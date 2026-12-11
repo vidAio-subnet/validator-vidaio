@@ -186,10 +186,22 @@ async def test_full_competition_through_the_control_api(
         )
         assert created.status_code == 201, created.text
         assert created.json() == {"competition_id": cid, "status": "SCHEDULED"}
+        # The status names the stored manifest by its digest and the items registered
+        # so far: what an operator's tool holds a plan against before it finishes a
+        # competition whose creation it never saw the answer to.
+        fresh = (await client.get(f"/competitions/{cid}", headers=AUTH)).json()
+        assert fresh["manifest_digest"] == manifest.manifest_digest()
+        assert fresh["evaluation_items"] == [] and fresh["commitment_root"] is None
 
         # Evaluation bytes are provisioned before the manifest commitment is
         # anchored; the deployed control path refuses an empty item matrix.
         seed_items(orch, cid, tmp_path / "item-src")
+        seeded = (await client.get(f"/competitions/{cid}", headers=AUTH)).json()
+        assert seeded["evaluation_items"] == [
+            {"item_index": int(row["item_index"]), "item_commitment": row["item_commitment"]}
+            for row in pers.list_items(orch.conn, cid)
+        ]
+        assert [item["item_index"] for item in seeded["evaluation_items"]] == [0, 1, 2]
 
         bad = await client.post(
             "/competitions", headers=AUTH, json={"manifest": {"competition_id": "x"}}
@@ -301,6 +313,8 @@ async def test_full_competition_through_the_control_api(
         assert status["commitment_root"] == body["root"]
         assert {c["hotkey"] for c in status["contenders"]} == {"hk-a", "hk-b"}
         assert status["podium"] == []
+        # only a dubbing competition's status carries its listening round
+        assert "listening" not in status
 
         assert (await client.get("/competitions/nope", headers=AUTH)).status_code == 404
 

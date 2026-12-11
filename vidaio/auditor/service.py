@@ -40,7 +40,7 @@ from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime
 from threading import Lock, get_ident, local
-from typing import Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 from pydantic import ValidationError
 
@@ -94,6 +94,7 @@ from vidaio.validator.availability import (
 from vidaio.competition.economic_result import (
     CompetitionDedupCandidate,
     CompetitionEconomicResultError,
+    ListeningEvidence,
     competition_dedup_losers,
     derive_competition_economics,
     repo_account_key,
@@ -106,6 +107,7 @@ from vidaio.competition.anchor_evidence import (
 from vidaio.competition.item_commitment import (
     compression_item_commitment,
     evaluation_item_commitment,
+    dubbing_item_commitment,
     interpolation_item_commitment,
     removal_item_commitment,
 )
@@ -189,6 +191,76 @@ _MAX_AUDIT_METADATA_BYTES = 16 * 1024 * 1024
 #: check is PROVABLE from the log's own bytes (no metagraph), so it fires even for a burn/empty log.
 _CENSUS_SOURCE = "census"
 _COMPETITION_SOURCE = "competition-economics"
+#: The largest listening plan or votes file the auditor reads.
+_MAX_LISTENING_FILE_BYTES = 8 * 1024 * 1024
+
+
+def _published_listening_evidence(
+    store: Any,
+    comp_input: Any,
+    census_by_hotkey: Mapping[str, Any],
+    manifest: Any,
+    chain: Any = None,
+) -> ListeningEvidence | None:
+    """The published files of a competition's listening round, read by the digests the
+    competition input binds, held to the anchored manifest (a round is carried exactly
+    when the manifest has one, with its seats, listeners, aspects, draw and items), a
+    drawn plan's block held to ``chain`` (the first block at or after the manifest's
+    draw instant, with the plan's hash), with every candidate tied to this competition
+    by its bundles and the scores of the packets of every candidate that is no longer a
+    subject. ``None`` for a competition without a round (and a manifest without one). A
+    file that cannot be fetched raises an ``OSError``/``FileNotFoundError``, a draw
+    block the chain cannot show ``DrawUnavailable`` (both unverified); one that is not
+    what it should be, or a round the manifest does not have, raises ``ValueError``
+    (``DrawMismatch`` for the draw's block)."""
+    from vidaio.competition import listening as rounds
+    from vidaio.competition.listening_evidence import (
+        candidate_packet_scores,
+        manifest_binding_problems,
+        verify_draw_on_chain,
+    )
+
+    committed = getattr(comp_input, "listening", None)
+    if committed is None:
+        problems = manifest_binding_problems(manifest, comp_input, None)
+        if problems:
+            raise ValueError("; ".join(problems))
+        return None
+
+    def fetch(digest: str | None, size: int | None) -> bytes | None:
+        if digest is None:
+            return None
+        data = store.get_digest_limited(
+            ArtifactKind.MANIFEST, digest, max_bytes=_MAX_LISTENING_FILE_BYTES
+        )
+        if len(data) != size:
+            raise ValueError("a published listening file differs in size from its binding")
+        return data
+
+    plan_bytes = fetch(committed.plan_digest, committed.plan_bytes)
+    votes_bytes = fetch(committed.votes_digest, committed.votes_bytes)
+    plan = None
+    if plan_bytes is not None:
+        try:
+            plan = rounds.load_plan(plan_bytes)
+        except rounds.ListeningError as exc:
+            raise ValueError(f"the published listening plan cannot be read: {exc}") from exc
+    problems = manifest_binding_problems(manifest, comp_input, plan)
+    if plan is not None:
+        problems += rounds.plan_identity_problems(
+            plan, {hotkey: entry.coldkey for hotkey, entry in census_by_hotkey.items()}
+        )
+    if problems:
+        raise ValueError(
+            "the listening round is not the one the anchored manifest and the census allow: "
+            + "; ".join(problems[:4])
+        )
+    if plan is not None:
+        verify_draw_on_chain(chain, plan, manifest)
+    scores = {} if plan is None else candidate_packet_scores(store, comp_input, plan)
+    return ListeningEvidence(plan=plan_bytes, votes=votes_bytes, candidate_packet_scores=scores)
+
+
 _LOG = get_logger(__name__)
 
 
@@ -658,6 +730,9 @@ class Auditor:
                         frame_factor=competition_items[
                             (item.challenge_id, item.item_id)
                         ].frame_factor,
+                        dubbing_language=competition_items[
+                            (item.challenge_id, item.item_id)
+                        ].dubbing_language,
                     )
                     if item.source == "competition"
                     and competition_input is not None
@@ -1470,6 +1545,53 @@ class Auditor:
                                 "open its anchored manifest commitment"
                             )
 
+                if manifest.track == "dubbing":
+                    commitments = manifest.evaluation_item_commitments or []
+                    languages = () if manifest.dubbing is None else manifest.dubbing.languages
+                    if len(comp_input.items) != len(commitments) or len(languages) != len(
+                        commitments
+                    ):
+                        raise ValueError(
+                            f"dubbing competition input has {len(comp_input.items)} "
+                            f"item(s), but the anchored manifest commits "
+                            f"{len(commitments)} with {len(languages)} language(s)"
+                        )
+                    for expected_index, (item, committed) in enumerate(
+                        zip(comp_input.items, commitments, strict=True)
+                    ):
+                        if (
+                            item.item_index != expected_index
+                            or item.input_sha256 is None
+                            or item.reference_sha256 is None
+                            or item.dubbing_language is None
+                            or item.item_commitment is None
+                        ):
+                            raise ValueError(
+                                f"dubbing evaluation item {expected_index} has an "
+                                "incomplete or reordered commitment preimage"
+                            )
+                        if item.dubbing_language != languages[expected_index]:
+                            raise ValueError(
+                                f"dubbing evaluation item {expected_index} language "
+                                f"{item.dubbing_language!r} is not the manifest's "
+                                f"{languages[expected_index]!r}"
+                            )
+                        derived_item_commitment = dubbing_item_commitment(
+                            competition_id=comp_input.competition_id,
+                            item_index=item.item_index,
+                            input_sha256=item.input_sha256,
+                            reference_sha256=item.reference_sha256,
+                            language=item.dubbing_language,
+                        )
+                        if (
+                            item.item_commitment != derived_item_commitment
+                            or committed != derived_item_commitment
+                        ):
+                            raise ValueError(
+                                f"dubbing evaluation item {expected_index} does not "
+                                "open its anchored manifest commitment"
+                            )
+
                 compression_commitments = (
                     manifest.evaluation_item_commitments
                     if manifest.track == "compression"
@@ -1682,6 +1804,34 @@ class Auditor:
                                     "interpolation competition bundle does not bind the "
                                     "committed evaluation-item preimage"
                                 )
+                        if comp_input.track == "dubbing":
+                            binding = bundle.competition_item
+                            actual_binding = (
+                                None
+                                if binding is None
+                                else (
+                                    binding.item_index,
+                                    binding.input_sha256,
+                                    binding.reference_sha256,
+                                    binding.dubbing_language,
+                                    binding.item_commitment,
+                                )
+                            )
+                            if (
+                                bundle.stage.value != "competition_sealed"
+                                or actual_binding
+                                != (
+                                    item.item_index,
+                                    item.input_sha256,
+                                    item.reference_sha256,
+                                    item.dubbing_language,
+                                    item.item_commitment,
+                                )
+                            ):
+                                raise ValueError(
+                                    "dubbing competition bundle does not bind the "
+                                    "committed evaluation-item preimage"
+                                )
                         if bundle.execution_image_digest is None:
                             raise ValueError(
                                 "competition bundle does not bind its execution image"
@@ -1780,6 +1930,9 @@ class Auditor:
                         f"expected {sorted(dedup_losers)}, committed "
                         f"{sorted(committed_losers)}"
                     )
+                listening_evidence = _published_listening_evidence(
+                    store, comp_input, census_by_hotkey, manifest, self._chain
+                )
             except (
                 BundleUnavailable,
                 CompetitionAnchorUnavailable,
@@ -1811,7 +1964,9 @@ class Auditor:
                 )
                 return None, RewardWindowState(), (failed,)
             try:
-                derivation = derive_competition_economics(comp_input, packet_scores)
+                derivation = derive_competition_economics(
+                    comp_input, packet_scores, listening_evidence
+                )
                 derived_result = derivation.result
             except CompetitionEconomicResultError as exc:
                 failed = verdict(

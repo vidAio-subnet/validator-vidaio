@@ -27,6 +27,19 @@ class WeightSetterConfig(BaseModel):
     #: finalizer's publish — and loses that race every epoch (mainnet 2026-09-06).
     stale_snapshot_retry_seconds: float = Field(default=300.0, gt=0)
     reveal_grace_seconds: float = Field(default=72 * 60.0, ge=0)
+    #: How many finalized blocks past its attempt a commit-reveal intent is held
+    #: when the chain shows no trace of it: no pending commit for this hotkey, and
+    #: a weight record dated BEFORE the attempt. After that many blocks the commit
+    #: is taken as never having landed, the intent is abandoned and the next
+    #: attempt submits again. The proof must name the finalized block it was read
+    #: at and that block's timestamp must be recent; without both, the intent is
+    #: held as before, at any age.
+    #:
+    #: 900 blocks (about 3 hours) = 128 (the extrinsic's mortal era) + 20
+    #: (finality) + one 360-block tempo of slack + one more tempo in case the
+    #: runtime only moves `LastUpdate` at reveal rather than at commit. Keep it
+    #: well above the longest honest commit-to-reveal delay; 300 is the floor.
+    reveal_expiry_blocks: int = Field(default=900, ge=300)
 
     #: Timeout around anchor_commitment. set_weights is deliberately not caller-
     #: bounded; both live writes may span inclusion + finalization. Keep this at

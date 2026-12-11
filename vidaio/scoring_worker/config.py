@@ -23,6 +23,57 @@ from vidaio.scoring_worker.inputs import (
 )
 
 
+class DubbingWorkerConfig(BaseModel):
+    """Where the dubbing measurement tool runs (config section ``scoring_worker.dubbing``).
+
+    The tool has its own interpreter and model files (vidaio/scoring_worker/
+    dubbing_backend.py). None of this names a score lever an operator may tune: the
+    precision is fixed in the backend, and the thread count is part of the measurement
+    runtime a competition's manifest commits to, so a worker configured otherwise simply
+    refuses that competition's requests.
+    """
+
+    #: the interpreter of the measurement environment
+    python: str = Field(min_length=1)
+    #: the folder that holds the pinned model files
+    models: str = Field(min_length=1)
+    threads: int = Field(8, ge=1, le=256)
+    # --- time, all of it from the item's size -------------------------------------
+    # The worker's one ``request_timeout`` is not used for a dubbing request. The tool
+    # works line by line: 15 to 19 s per script line were measured on one machine and
+    # 32 to 34 s on a slower one, so time is given by the script's lines, with a small
+    # part by the clip's length.
+    #
+    #   one run of the tool   timeout_base_seconds + timeout_per_line x lines
+    #                         + timeout_per_clip_second x clip, at most timeout_seconds
+    #   one whole request     request_base_seconds + 4 runs (the item's original once
+    #                         per item, the entry's run, and after a failure the
+    #                         original again and the entry again)
+    #
+    # With these defaults a run gets 300 s + 120 s per line + 5 s per second of clip, at
+    # most 7200 s, and a request gets 1500 s + 480 s per line + 20 s per second of clip.
+    # The orchestrator's scoring client waits by the same rule
+    # (``orchestrator.dubbing_scoring_timeout_*``) and has to be at or above this.
+    #: the longest one run may take, whatever the item
+    timeout_seconds: float = Field(7200.0, gt=0)
+    #: one run: the model load and start-up...
+    timeout_base_seconds: float = Field(300.0, gt=0)
+    #: ...plus this many seconds per line of the script...
+    timeout_per_line: float = Field(120.0, ge=0)
+    #: ...plus this many seconds per second of clip
+    timeout_per_clip_second: float = Field(5.0, ge=0)
+    #: one request, beyond its runs: copying the bundles and the entry's file, the item
+    #: checks, the decodes
+    request_base_seconds: float = Field(300.0, gt=0)
+    #: An item is refused when it is brought in if measuring its own original took more
+    #: than this share of one run's time ON THE MACHINE THAT BRINGS IT IN. A worker holds
+    #: a run that ran out of time against the entry only when the original fits in half
+    #: of a run's time, so an item ingested at 0.3 leaves room for validators up to 1.67
+    #: times slower than the ingesting machine. At 34 s a line (the slower machine
+    #: measured) every item fits under the defaults above up to about 60 lines.
+    ingest_original_max_share: float = Field(0.3, gt=0, le=0.5)
+
+
 class ScoringWorkerConfig(BaseModel):
     # --- HTTP surface -----------------------------------------------------
     host: str = "127.0.0.1"
@@ -115,6 +166,12 @@ class ScoringWorkerConfig(BaseModel):
     #: NEVER stamps a version supplied by the caller: a request that names a
     #: different scorer is rejected 409 rather than answered by the wrong scorer.
     scorer_version: str = "vidaio-scorer/1"
+
+    # --- dubbing track ----------------------------------------------------
+    #: The dubbing measurement tool; absent = the worker does not score dubbing (a
+    #: dubbing request gets a typed 501). It is not part of the scorer identity of this
+    #: worker: the dubbing runtime has its own commitment, anchored per competition.
+    dubbing: DubbingWorkerConfig | None = None
 
     # --- media tooling ----------------------------------------------------
     ffmpeg_path: str = "ffmpeg"

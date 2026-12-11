@@ -95,6 +95,16 @@ weight-setter and the two auditors.
   `btcli subnet register` on netuid 85. The pod **fails fast at startup** if
   neither a wallet nor a seed is present in bittensor mode. In report mode the
   chainsim stand-in is `chain.validator_hotkey` + a bearer `chain.auth_token`.
+- **A chain endpoint that is archival and current.** `chain.endpoint` is an
+  explicit `wss://` URL with no credential in it: no userinfo, no query, no key
+  in the path. If your endpoint needs a key, the key travels as a websocket
+  handshake header read from a secret, never in the URL:
+  `VIDAIO__CHAIN__ENDPOINT_AUTH='{"wss://your-endpoint:443": {"header": "x-api-key", "secret_file": "/run/secrets/chain_rpc_key"}}'`
+  (or `"secret_env": "CHAIN_RPC_KEY"`; with `"header": "authorization", "scheme": "Bearer"`
+  for a bearer token). A public endpoint needs none of this and the default
+  sends no header. Live preflight proves, per endpoint, that the head is
+  current, that a configured header was sent, and that state 7,200 blocks back
+  is served. See [`vidaio/chain/README.md`](../vidaio/chain/README.md).
 - **ffmpeg + libvmaf** on `PATH` — both AUDITORS genuinely recompute over real
   ffmpeg/libvmaf (`RealScoreRecomputer`, `vidaio/auditor/recomputer.py`), and the
   owner's scoring worker/challenge service execute them too. Nothing is mocked in
@@ -412,8 +422,26 @@ do not enable chain/metagraph polling. Accepted-only publication queues get
 separate bounded retry wakeups without those reads. The production read pins all pending-commit pages,
 `Uids`, `Weights`, and `LastUpdate` to the **same finalized hash**. Only a dated,
 matching vector accepts the intent and updates the success counter/clock once.
-No commit plus old/empty weights is a finality gap, not rejection: a known CR
-intent HOLDS at any age and blocks another submission until confirmed.
+No commit plus old/empty weights is first read as a finality gap, not rejection:
+a known CR intent HOLDS and blocks another submission. That hold has one end.
+When the same finalized read shows a weight record dated BEFORE the attempt, at
+a finalized block at least `weightsetter.reveal_expiry_blocks` past the attempt
+(default 900, about 3 hours: the extrinsic's 128-block era, finality, and two
+tempos of slack), and that block's own timestamp is recent (within
+`chain.max_finalized_head_age_seconds`), the commit is taken as never having
+landed. The intent is abandoned as `commit_reveal_never_landed` (CRITICAL log,
+`weightsetter_abandoned_intents_total{resolution="commit_reveal_never_landed"}`)
+and the same attempt submits again. A commit that is still pending, a record
+that cannot be dated, a record dated at or after the attempt (the commit
+landed; its reveal is late), or a read without its finalized block and time
+still holds at any age. One more case has an end: the commit landed
+(`LastUpdate` moved at or after the attempt) but its vector never became the
+chain's, for example because a target uid was recycled before the reveal. With
+no commit pending and a fresh proof at least `reveal_expiry_blocks` past that
+`LastUpdate`, the intent is abandoned as `commit_reveal_never_applied`. Two
+cases still hold until an operator looks: a hotkey that has no weight record at
+all, and an intent recorded by an older release with an attempt block below a
+`LastUpdate` that was already on chain.
 Startup/scheduled reconciliation also covers legacy `pending` rows with NULL
 resolution: a strictly boolean `commit_reveal_enabled() == True` durably labels
 them `commit_reveal_pending` before reading old/empty weights. This is a
@@ -454,8 +482,9 @@ a persistently failing old publication can delay younger rows.
 Only `PendingWeightReveal`, raised on a positive finalized pending-commit read,
 uses the once-only INFO path. Generic `ChainStateUnavailable` RPC/storage errors
 still warn on every failed read, including for known CR intents, while HOLDing.
-Unconfirmed CR intents can HOLD
-indefinitely and require investigation rather than automatic abandonment.
+A CR intent whose commit is still pending, or whose record cannot be dated, can
+still HOLD indefinitely and needs investigation; only the dated proof above ends
+a hold by itself.
 
 The effective `last_success_age` limit clamps `max_last_success_age_seconds`
 (default **8,640 seconds / 2.4 hours**, previously 4.8 hours) between
@@ -478,6 +507,10 @@ A pending commitment alone never refreshes success health.
   grows a pinned-red `fatal_failure` check after `fail_fatal` fires.
 - **`/metrics`** (Prometheus): `vidaio_weightsetter_convergence` (peer agreement
   fraction), `weightsetter_chain_state_skips_total`, `weightsetter_pending_intents`,
+  `weightsetter_chain_best_head_age_seconds` and
+  `weightsetter_chain_finalized_head_age_seconds` (how old the node's own heads
+  are), `weightsetter_stale_chain_view_refusals_total{write}`,
+  `weightsetter_abandoned_intents_total{resolution}`,
   each audit endpoint's accepted `auditor_reports_total{status}`,
   `auditor_report_delivery_attempts_total{status}`, and
   `auditor_report_delivery_failures_total{status}`; the central API's
@@ -496,6 +529,51 @@ A pending commitment alone never refreshes success health.
   `chainsim.report_dir` — registered neurons, weight-vector history, anchored
   commitments, emission summary.
 
+### A stale chain view: what the hold looks like and what to do
+
+An endpoint behind a load balancer can answer from a node that is minutes or
+hours behind the head. A signature made from that view is lost: its nonce is
+already spent or its era is already over, and the node drops it without an
+error. So nothing is composed, signed or settled from a view that is not shown
+to be recent. The check is the age of the node's own heads (the host clock
+minus each block's timestamp), not how recently this process read.
+
+What you see in the weight-setter:
+
+- one ERROR, `the chain view is stale or incoherent — HOLDING`, with `reason`
+  (`best_head_stale`, `finalized_head_stale`, `head_in_future`,
+  `finalized_above_best`, `nonce_incoherent`, `view_unreadable`) and the numbers:
+  `best_block`, `best_head_age_seconds`, `finalized_block`,
+  `finalized_head_age_seconds`. It repeats once a minute while the hold lasts,
+  and an INFO `the chain view is current again` ends it;
+- `weightsetter_chain_state_skips_total{reason="chain_view_stale"}` (or
+  `chain_view_unavailable` when the heads could not be dated at all) and the two
+  head-age gauges, which should sit under 60 and 150 seconds;
+- if the view goes stale between that check and the signature, the signer
+  itself refuses: ERROR `refusing to sign` from the chain adapter,
+  `weightsetter_stale_chain_view_refusals_total{write="set_weights"}`, and the
+  intent is settled at once as `stale_chain_view`. It is never left pending.
+  A write that failed before anything was signed (a dropped socket, a failed
+  read) is settled the same way under its own name, `no_write_before_signing`;
+- one disagreeing answer does not cause a hold: a read a node cannot answer and
+  a head that is too old are each asked for again, and a view is read up to
+  three times, before the refusal stands;
+- the next attempt comes after `weightsetter.stale_snapshot_retry_seconds`
+  (300 s), not a full cadence later, on a new socket.
+
+The last confirmed vector stays live on chain throughout. What to do:
+
+1. Nothing, if it clears within a few retries. A reconnect usually reaches a
+   current node.
+2. `head_in_future`, or every endpoint looking stale at once: check the host
+   clock first.
+3. Otherwise the endpoint is behind. Compare its head with another source, then
+   change `chain.endpoint` or add a fallback that passes live preflight.
+4. A real finality stall holds every validator. Do not raise
+   `chain.max_best_head_age_seconds` / `max_finalized_head_age_seconds` to sign
+   through one.
+5. Never settle or delete intent rows by hand.
+
 ### Common failure modes, their reason codes, and what you do
 
 | Signal | Meaning | Operator action |
@@ -509,6 +587,14 @@ A pending commitment alone never refreshes success health.
 | `WEIGHT_DERIVATION_MISMATCH` (auditor/own-audit FAIL) | The published weight vector does not follow from the log's stated inputs (`build_weight_vector` + `quantize_u16` yields a different digest). | Report and alert the provable, anchored mismatch. Submit the authenticated authority-published vector unchanged until an operator takes explicit remedial action. |
 | **convergence divergence** (`vidaio_weightsetter_convergence` < 1.0) | Peer peer validators submitted different on-chain vectors this epoch. Root cause is a log/pipeline-version mismatch (there is no per-validator sampling difference anymore) — often a mixed `version_key` / epoch-log schema fleet, or a peer on a stale epoch. | Fence the fleet on `weightsetter.version_key` (bump it on any quantizer/epoch-log schema change); confirm all peer validators run the same build and read the same authority. Observe-only — it never changes your own submission. |
 | `weightsetter_pending_intents` not coming down | Weight intents stuck UNKNOWN — the chain cannot confirm or deny our vector (no `validator_hotkey`, or the read path down). Held deliberately: "we could not find out" is not evidence of absence. | Set `weightsetter.validator_hotkey`; restore the read path. Never force-settle by hand. |
+| `chain_view_stale` / `chain_view_unavailable` (attempt SKIPS, ERROR with the head ages) | The node that answered is behind the chain, or its heads could not be dated. Nothing is signed from it. Retried every 300 s on a new socket. | See "A stale chain view" above: host clock, then the endpoint. |
+| intent settled `stale_chain_view` (`weightsetter_stale_chain_view_refusals_total`) | The signer refused at the last moment: the view went stale after the attempt began. Nothing was signed or sent, so the intent is closed and the next attempt writes a new one. | None for one occurrence. Repeated: treat as a stale chain view. |
+| `chain rejected set_weights` with a `pool_rejection:` message | The node's pool refused the extrinsic for a stale nonce, a bad proof, an ancient era or a too-low priority, or (`nonce_taken`) another extrinsic of the same hotkey took the nonce. A definite rejection, but one that depends on which node answered: the socket is replaced and the attempt retried after 300 s. For `stale_nonce` and `nonce_taken` the signed hash was first looked for in finalized blocks and not found; had it been found, the write would have counted as landed. | None for one occurrence. Repeated: the endpoint's nodes disagree, or another writer shares the hotkey; change endpoint. |
+| `chain rejected set_weights` with "was included in finalized block N but its execution failed" | The extrinsic is in a block and its call failed there. The nonce is spent and nothing was written. | Read the failure named in the message; the next attempt writes again. |
+| `weightsetter_chain_endpoint_index{lane}` above 0 | The socket is on a fallback endpoint (1 = the first fallback). The primary was behind; it is tried again thirty minutes after it was left. The log line `subtensor socket connected` names the endpoint's origin. | None while the fallback is current. Find out why the primary fell behind. |
+| CRITICAL `ABANDONING a weight intent` with `evidence=commit_reveal_never_landed` | A commit-reveal write never reached the chain: no pending commit, and after `reveal_expiry_blocks` finalized blocks the weight record still predates the attempt. The intent is closed unpublished and the same attempt submits again. | Find out why the commit was lost (endpoint logs around the attempt). No manual settlement is needed. |
+| startup refuses: `refusing to connect: chain.endpoint_auth is configured but the chain library cannot be made to send a handshake header`, or `no handshake header was sent` | A credential is configured for the endpoint and could not be sent. Connecting without it would look like a flaky endpoint, so the process stops instead. | Run the release image as shipped (its build checks the library); check the `endpoint_auth` key is the exact endpoint URL. |
+| preflight: `chain.endpoint_auth[...]: handshake secret ... is not set / is empty / contains whitespace` | The secret named by `secret_env` / `secret_file` is missing or malformed in this environment. The value is never printed. | Provide the secret under that name or path; a file holds the key on one line. |
 | Child PARKED by the supervisor (CRITICAL) | Crash loop exhausted the restart budget. | Read the child's last logs, fix, restart the stack (or the child). |
 
 ---

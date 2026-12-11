@@ -33,14 +33,15 @@ import math
 import re
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import wraps
 from hashlib import blake2b
 from pathlib import Path
 from typing import Any, Callable, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 from vidaio.audit import NotConfiguredError
 from vidaio.chain.adapter import (
@@ -52,9 +53,31 @@ from vidaio.chain.adapter import (
     PendingWeightReveal,
     SetWeightsResult,
     SubmittedWeights,
+    is_tempo_gate_message,
     parse_anchor_digest,
 )
 from vidaio.chain.anchor_writer import anchor_writer_lock
+from vidaio.chain.endpoint_auth import (
+    EndpointAuthError,
+    EndpointAuthTable,
+    install_handshake_headers,
+)
+from vidaio.chain.signing_guard import (
+    NO_WRITE_PREFIX,
+    POOL_REJECTION_PREFIX,
+    STALE_CHAIN_VIEW_PREFIX,
+    ChainView,
+    ChainViewStale,
+    NothingSigned,
+    SigningGuardPolicy,
+    check_chain_view,
+    install_signing_guards,
+    read_chain_view,
+    read_fresh_chain_view,
+    retry_views,
+    signing_seam_problems,
+    substrate_method,
+)
 from vidaio.core import get_logger
 from vidaio.core.logging import restore_levels
 
@@ -68,11 +91,14 @@ from vidaio.core.logging import restore_levels
 from vidaio.tokenomics.quantize import U16_MAX, max_normalize_u16, quantize_u16
 
 __all__ = [
+    "AuthorityAnchorRejected",
     "BittensorAdapterConfig",
     "BittensorChainAdapter",
     "BittensorHotkeySigner",
     "BittensorReadOnlyChainAdapter",
     "ChainReadTimeout",
+    "ChainView",
+    "ChainViewStale",
     "CommitmentCapacity",
     "EpochScheduleView",
     "MetagraphView",
@@ -103,6 +129,47 @@ class ChainReadTimeout(ChainStateUnavailable, TimeoutError):
 
 _CHAIN_SHORT_READ_SECONDS = 30.0
 _CHAIN_ARCHIVE_READ_SECONDS = 120.0
+#: A freshness check that finds a stale view replaces the socket, but no more
+#: often than this.
+_STALE_VIEW_RECONNECT_SECONDS = 60.0
+#: A refused anchor prepare has an epoch waiting on it and a window of a few
+#: minutes, so its socket is replaced at once, not once a minute: but only this
+#: many times in a row. After that the once-a-minute rule applies until a prepare
+#: succeeds, so a refusal that no new socket cures cannot become a reconnect storm.
+_PREPARE_IMMEDIATE_RECONNECTS = 3
+#: A pinned read that some node could not answer is per-request routing, and a new
+#: socket to the same endpoint reaches the same nodes. This many such refusals in a
+#: row on one lane, with a fallback endpoint configured, and the lane moves on to
+#: the next endpoint after all: the pool behind this one does not hold together.
+_UNREADABLE_REFUSALS_BEFORE_ROTATION = 3
+#: After the choice of endpoint has moved off the primary, the primary is tried
+#: again this long later (at a freshness check, never right before a signature).
+_PRIMARY_RETURN_SECONDS = 1800.0
+
+
+def endpoint_origin_for_log(url: str) -> str:
+    """`scheme://host:port` of an endpoint, for a log line or a status field.
+
+    Only the origin: user information, path and query are dropped, so nothing
+    that could carry a credential is ever printed. A bare network name (no URL)
+    is returned as it is; anything else that cannot be parsed is "unknown".
+    """
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        return text if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", text) else "unknown"
+    try:
+        parsed = urlsplit(text)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        return "unknown"
+    if not parsed.scheme or not host:
+        return "unknown"
+    if port is None:
+        port = {"wss": 443, "https": 443, "ws": 80, "http": 80}.get(parsed.scheme.lower())
+    host = f"[{host}]" if ":" in host else host
+    return f"{parsed.scheme.lower()}://{host}" + ("" if port is None else f":{port}")
 
 
 def _bounded_chain_read(*, archive: bool = False):
@@ -135,6 +202,29 @@ class AuthorityAnchorExpiredAbsent(RuntimeError):
             f"authority anchor {evidence['extrinsic_hash']} expired without inclusion; "
             f"finalized blocks {evidence['search_start']}..{evidence['search_end']} "
             "were completely searched"
+        )
+
+
+class AuthorityAnchorRejected(OSError):
+    """The node answered the one send with an error: it did not take this hash.
+
+    Before this was typed, any error object in the node's answer was read as "no
+    acknowledgement" and the hash stayed pending, silently, until its whole mortal
+    era had been searched. A rejection is still never resent (the durable hash is
+    the only thing that may be confirmed), but it is now known at once, with the
+    node's own code and reason.
+    """
+
+    def __init__(self, extrinsic_hash: str, code: int | None, reason: str) -> None:
+        self.extrinsic_hash = extrinsic_hash
+        self.code = code
+        self.reason = reason
+        #: The view-dependent kind (`_classify_pool_rejection`), or None.
+        self.kind = _classify_pool_rejection(reason)
+        super().__init__(
+            f"authority anchor {extrinsic_hash} was rejected by the node (code "
+            f"{'unknown' if code is None else code}): {reason}; it is never sent "
+            "again and its hash stays pending until it is confirmed or expires"
         )
 
 
@@ -419,6 +509,10 @@ class BittensorAdapterConfig:
     #: these as fallback endpoints; an empty tuple preserves one-endpoint launch
     #: config while allowing a second public archive RPC without a code change.
     fallback_endpoints: tuple[str, ...] = ()
+    #: Handshake credentials keyed by endpoint URL: header name and where the
+    #: secret lives, never its value (vidaio/chain/endpoint_auth.py). Empty = no
+    #: header is sent to any endpoint.
+    endpoint_auth: Mapping[str, Any] = field(default_factory=dict, repr=False)
     #: On-disk btcli wallet (takes precedence over the seed env when both exist).
     wallet_name: str = ""
     wallet_hotkey: str = ""
@@ -438,6 +532,11 @@ class BittensorAdapterConfig:
     weight_readback_delay_seconds: float = 12.0
     metagraph_ttl_seconds: float = 120.0
     reconnect_after_consecutive_failures: int = 3
+    #: Nothing is signed from a chain view older than this. Ages are the local
+    #: clock minus the block's own `Timestamp.Now`, at the best and at the
+    #: finalized head (vidaio/chain/signing_guard.py).
+    max_best_head_age_seconds: float = 60.0
+    max_finalized_head_age_seconds: float = 150.0
     #: Internal construction mode for public/read-only services. In this mode no
     #: wallet or seed is loaded, validator identity lookups are skipped, and every
     #: signing/mutation method raises :class:`ReadOnlyChainError` locally.
@@ -477,6 +576,8 @@ class BittensorAdapterConfig:
             raise ValueError("weight_readback_delay_seconds must be non-negative")
         if self.reconnect_after_consecutive_failures < 1:
             raise ValueError("reconnect_after_consecutive_failures must be at least 1")
+        # Validates both thresholds (best in [24, 240], finalized at or above best).
+        self.signing_policy()
         normalized_fallbacks = tuple(value.strip() for value in self.fallback_endpoints)
         if any(not value for value in normalized_fallbacks):
             raise ValueError("fallback_endpoints must not contain empty values")
@@ -485,6 +586,23 @@ class BittensorAdapterConfig:
         if self.endpoint.strip() and self.endpoint.strip() in normalized_fallbacks:
             raise ValueError("fallback_endpoints must not repeat the primary endpoint")
         object.__setattr__(self, "fallback_endpoints", normalized_fallbacks)
+        # Rejects an entry for an endpoint that is not configured, a non-wss
+        # endpoint and a malformed header before any socket is opened.
+        self.endpoint_auth_table()
+
+    def endpoint_auth_table(self) -> EndpointAuthTable:
+        """Which configured endpoints get a handshake header (may be empty)."""
+        return EndpointAuthTable.from_config(
+            self.endpoint_auth,
+            endpoints=(self.endpoint, *self.fallback_endpoints),
+        )
+
+    def signing_policy(self) -> SigningGuardPolicy:
+        """The head-age limits behind every signature and every freshness hold."""
+        return SigningGuardPolicy(
+            max_best_head_age_seconds=float(self.max_best_head_age_seconds),
+            max_finalized_head_age_seconds=float(self.max_finalized_head_age_seconds),
+        )
 
 
 # --------------------------------------------------------------------------------------
@@ -528,6 +646,16 @@ class BittensorChainAdapter:
         self._retired_generation_sequences: set[int] = set()
         self._next_transport_sequence = 0
         self._chain_read_scope = threading.local()
+        # Which configured endpoint the next socket dials (0 = the primary), which
+        # one each lane's current socket was dialed with, and when the choice left
+        # the primary. Set before the first connect, which reads them.
+        self._endpoint_rotation = 0
+        self._lane_rotation: dict[str, int] = {}
+        self._lane_endpoint: dict[str, dict[str, Any]] = {}
+        self._left_primary_at: float | None = None
+        self._unreadable_refusals: dict[str, int] = {}
+        self._prepare_reconnects = 0
+        self._stale_view_reconnects: dict[str, float] = {}
 
         # How the socket is (re)built. Tests pass a fake factory; production
         # defaults to the real, lazily-imported one. When only a transport is
@@ -540,7 +668,9 @@ class BittensorChainAdapter:
             # Injected unit-test transports are intentionally single objects.
             self._anchor_transport_is_shared = True
         else:
-            self._connect_transport = lambda: _connect_real_transport(config)
+            self._connect_transport = lambda: _connect_real_transport(
+                self._rotated_config()
+            )
             self._anchor_transport_is_shared = False
 
         self._transport: _SubtensorTransport = (
@@ -548,6 +678,7 @@ class BittensorChainAdapter:
         )
         self._validate_transport_identity(self._transport)
         self._main_generation = self._new_generation(self._transport)
+        self._note_connected("main", self._transport, 0)
         # Historical private aliases retained for diagnostics/tests. They always
         # point at the current generation and are swapped together under
         # ``_transport_state_lock``.
@@ -801,6 +932,7 @@ class BittensorChainAdapter:
                         "condemned": condemned,
                     },
                 )
+                dialed_rotation = self._endpoint_rotation
                 replacement = self._connect_transport()
                 replacement_generation = self._new_generation(replacement)
                 expired_replacement = replacement_generation
@@ -829,6 +961,7 @@ class BittensorChainAdapter:
                     self._retire_generation("redundant-main", replacement_generation)
                     return
                 assert old_generation is not None
+                self._note_connected("main", replacement, dialed_rotation)
                 if old_generation.transport is not replacement:
                     self._retire_generation("main", old_generation)
                 else:
@@ -926,6 +1059,7 @@ class BittensorChainAdapter:
             with self._transport_state_lock:
                 if not self._anchor_reconnect_due():
                     return
+            dialed_rotation = self._endpoint_rotation
             replacement = self._connect_transport()
             self._validate_transport_identity(replacement)
             replacement_generation = self._new_generation(replacement)
@@ -951,6 +1085,8 @@ class BittensorChainAdapter:
             if redundant:
                 self._retire_generation("redundant-anchor", replacement_generation)
                 return
+            if not self._anchor_transport_is_shared:
+                self._note_connected("anchor", replacement, dialed_rotation)
             if (
                 old_generation is not None
                 and old_generation.transport is not replacement
@@ -1025,6 +1161,194 @@ class BittensorChainAdapter:
         else:
             self._anchor_consecutive_failures = 0
 
+    def _condemn_anchor_lane(self) -> None:
+        """Make the next commitment call open a new socket."""
+        if self._anchor_transport_is_shared:
+            self._condemned = True
+        else:
+            self._anchor_condemned = True
+
+    def _rotated_config(self) -> BittensorAdapterConfig:
+        """The configuration with the endpoint list rotated to the current choice.
+
+        The SDK dials the first endpoint and only moves on when a connection
+        fails. A primary that answers but is far behind therefore never fails
+        over. Each stale-view refusal moves the choice one endpoint on
+        (`_next_endpoint`), so the next socket starts on a fallback, with the
+        others (the old primary last) behind it. Credentials are keyed by URL and
+        follow their endpoint.
+        """
+        endpoints = [self._config.endpoint, *self._config.fallback_endpoints]
+        shift = self._endpoint_rotation % len(endpoints)
+        if shift == 0 or not self._config.endpoint:
+            return self._config
+        rotated = endpoints[shift:] + endpoints[:shift]
+        return replace(
+            self._config, endpoint=rotated[0], fallback_endpoints=tuple(rotated[1:])
+        )
+
+    def _endpoint_count(self) -> int:
+        """How many endpoints the choice rotates over; 1 when it cannot rotate."""
+        if not self._config.endpoint:
+            return 1
+        return 1 + len(self._config.fallback_endpoints)
+
+    def _anchor_lane(self) -> str:
+        """The lane name of the socket that signs commitments."""
+        return "main" if self._anchor_transport_is_shared else "anchor"
+
+    def _next_endpoint(self, lane: str | None = None) -> bool:
+        """Point the next socket at the next configured endpoint; False with none.
+
+        With `lane`, the choice only moves on if that lane's socket was dialed
+        with the current choice. If the other lane has already moved it, this
+        lane's socket is simply behind the choice: a new socket is enough, and
+        moving again would walk the choice past the endpoint just chosen (with
+        two endpoints, straight back to the one that was left).
+        """
+        count = self._endpoint_count()
+        if count < 2:
+            return False
+        with self._transport_state_lock:
+            dialed = self._lane_rotation.get(lane) if lane is not None else None
+            if dialed is not None and dialed % count != self._endpoint_rotation % count:
+                return True
+            if self._endpoint_rotation % count == 0:
+                self._left_primary_at = time.monotonic()
+            self._endpoint_rotation += 1
+            if self._endpoint_rotation % count == 0:
+                self._left_primary_at = None
+        return True
+
+    def _return_to_primary_if_due(self, lane: str, cap: str) -> None:
+        """Bring this lane back to the primary once the choice has returned to it.
+
+        The choice returns to the primary `_PRIMARY_RETURN_SECONDS` after it
+        left. A lane whose socket is still on a fallback is then condemned, so
+        the check that called this runs on the primary. If the primary is still
+        behind, that check refuses and the lane moves on again at once (the
+        once-a-minute rule is lifted for that one move).
+        """
+        count = self._endpoint_count()
+        if count < 2:
+            return
+        with self._transport_state_lock:
+            left = self._left_primary_at
+            if left is not None and time.monotonic() - left >= _PRIMARY_RETURN_SECONDS:
+                self._endpoint_rotation = 0
+                self._left_primary_at = None
+                self._log.info(
+                    "returning to the primary chain endpoint",
+                    extra={"fields": {"after_seconds": _PRIMARY_RETURN_SECONDS}},
+                )
+            behind_choice = (
+                self._endpoint_rotation % count == 0
+                and self._lane_rotation.get(lane, 0) % count != 0
+            )
+            if not behind_choice:
+                return
+            self._stale_view_reconnects.pop(cap, None)
+        if lane == "main":
+            self._condemned = True
+        else:
+            self._anchor_condemned = True
+
+    def _new_socket_may_help(self, lane: str, refusal: ChainViewStale) -> bool:
+        """Whether this refusal is a reason to replace the lane's socket.
+
+        A read pinned to a hash that some node could not answer means the
+        endpoint routes calls to different nodes. A new socket reaches the same
+        pool of nodes, so replacing it only costs a connection: unless it keeps
+        happening and there is another endpoint to go to.
+        """
+        if refusal.reason != "view_unreadable":
+            self._unreadable_refusals.pop(lane, None)
+            return True
+        if self._endpoint_count() < 2:
+            return False
+        seen = self._unreadable_refusals.get(lane, 0) + 1
+        if seen < _UNREADABLE_REFUSALS_BEFORE_ROTATION:
+            self._unreadable_refusals[lane] = seen
+            return False
+        self._unreadable_refusals.pop(lane, None)
+        return True
+
+    def _note_connected(
+        self, lane: str, transport: _SubtensorTransport, rotation: int
+    ) -> None:
+        """Record and log which endpoint a lane's new socket is on (origin only)."""
+        endpoints = (
+            [self._config.endpoint, *self._config.fallback_endpoints]
+            if self._config.endpoint
+            else [self._config.network]
+        )
+        index = rotation % len(endpoints)
+        origin = endpoint_origin_for_log(endpoints[index])
+        reader = getattr(transport, "dialed_endpoint", None)
+        if callable(reader):
+            # The library may have failed over on its own while connecting: ask
+            # the socket where it actually is.
+            try:
+                reached = endpoint_origin_for_log(reader())
+            except Exception:  # noqa: BLE001 - a status read never fails a connect
+                reached = ""
+            if reached and reached != "unknown" and reached != origin:
+                origin = reached
+                index = next(
+                    (
+                        position
+                        for position, url in enumerate(endpoints)
+                        if endpoint_origin_for_log(url) == reached
+                    ),
+                    -1,
+                )
+        with self._transport_state_lock:
+            self._lane_rotation[lane] = rotation
+            self._lane_endpoint[lane] = {"endpoint": origin, "index": index}
+        self._log.info(
+            "subtensor socket connected",
+            extra={
+                "fields": {
+                    "lane": lane,
+                    "endpoint": origin,
+                    "endpoint_index": index,
+                    "primary": index == 0,
+                }
+            },
+        )
+
+    def endpoint_status(self) -> dict[str, dict[str, Any]]:
+        """Per lane, the endpoint its current socket was opened on.
+
+        `endpoint` is an origin (`scheme://host:port`), `index` its position in
+        the configured list (0 = `chain.endpoint`, 1.. = the fallbacks, -1 when it
+        is none of them). For logs and gauges; never anything of a credential.
+        """
+        with self._transport_state_lock:
+            return {lane: dict(entry) for lane, entry in self._lane_endpoint.items()}
+
+    def _stale_view_reconnect_due(self, lane: str) -> bool:
+        """Whether a stale view may replace this lane's socket now (once a minute).
+
+        A caller that retries every few seconds (the finalizer's ticks) must not
+        turn a long outage into a reconnect storm against an endpoint that
+        rate-limits new connections.
+        """
+        now = time.monotonic()
+        last = self._stale_view_reconnects.get(lane)
+        if last is None or now - last >= _STALE_VIEW_RECONNECT_SECONDS:
+            self._stale_view_reconnects[lane] = now
+            return True
+        return False
+
+    def _prepare_reconnect_due(self) -> bool:
+        """Whether a refused anchor prepare may replace the signing socket now."""
+        if self._prepare_reconnects < _PREPARE_IMMEDIATE_RECONNECTS:
+            self._prepare_reconnects += 1
+            self._stale_view_reconnects["anchor"] = time.monotonic()
+            return True
+        return self._stale_view_reconnect_due("anchor")
+
     # -- reads (cached snapshot) ---------------------------------------------------
 
     def current_block(self) -> int:
@@ -1075,6 +1399,183 @@ class BittensorChainAdapter:
             self._note_raise()
             raise ChainStateUnavailable(
                 f"cannot read the GRANDPA-finalized block: {type(exc).__name__}: {exc}"
+            ) from exc
+
+    @_bounded_chain_read()
+    def chain_view(self) -> ChainView:
+        """Best and finalized heads with their own block times, read now.
+
+        Never cached and never the metagraph snapshot: "how recently this process
+        read" says nothing about how old the head it read is. A transport that
+        cannot date its heads raises, so callers hold instead of assuming.
+        """
+        try:
+            with self._transport_call() as transport:
+                reader = getattr(transport, "chain_view", None)
+                if not callable(reader):
+                    raise ChainStateUnavailable(
+                        "transport cannot date the chain head it serves"
+                    )
+                view = reader()
+            if not isinstance(view, ChainView):
+                raise TypeError(
+                    f"chain_view returned {type(view).__name__}, expected ChainView"
+                )
+            return view
+        except ChainViewStale:
+            # A node could not answer a pinned read. That is routing, not a broken
+            # socket: it does not count toward a reconnect.
+            raise
+        except ChainStateUnavailable:
+            self._note_raise()
+            raise
+        except Exception as exc:  # noqa: BLE001 - an undated head must HOLD
+            self._note_raise()
+            raise ChainStateUnavailable(
+                f"cannot read a dated chain view: {type(exc).__name__}: {exc}"
+            ) from exc
+
+    def _fresh_view_on(self, transport: Any) -> ChainView:
+        """A view that passed its check on this transport, after bounded re-reads."""
+        policy = self._config.signing_policy()
+        fresh = getattr(transport, "fresh_chain_view", None)
+        if callable(fresh):
+            view = fresh(policy)
+        else:
+            single = getattr(transport, "chain_view", None)
+            if not callable(single):
+                raise ChainStateUnavailable(
+                    "transport cannot date the chain head it serves"
+                )
+
+            def read_and_check() -> ChainView:
+                candidate = single()
+                if isinstance(candidate, ChainView):
+                    check_chain_view(candidate, policy)
+                return candidate
+
+            view = retry_views(read_and_check)
+        if not isinstance(view, ChainView):
+            raise TypeError(
+                f"chain_view returned {type(view).__name__}, expected ChainView"
+            )
+        return view
+
+    @_bounded_chain_read()
+    def _fresh_main_view(self) -> ChainView:
+        with self._transport_call() as transport:
+            return self._fresh_view_on(transport)
+
+    def require_fresh_anchor_view(self) -> ChainView:
+        """`require_fresh_chain_view` on the socket that SIGNS commitments.
+
+        Commitments and authority anchors are signed on their own socket, which
+        may be on a different node from the read socket and may have been opened
+        an epoch ago. A caller about to record something that must then be
+        anchored asks this lane, not the read lane.
+        """
+        if self._config.read_only:
+            raise ReadOnlyChainError("wallet-free reader has no signing lane")
+
+        def invoke() -> ChainView:
+            with self._anchor_transport_call() as transport:
+                return self._fresh_view_on(transport)
+
+        lane = self._anchor_lane()
+        self._return_to_primary_if_due(lane, "anchor")
+        try:
+            view = _run_with_timeout(
+                invoke,
+                min(_CHAIN_SHORT_READ_SECONDS, self._config.rpc_timeout_seconds),
+                "anchor_chain_view",
+            )
+            self._unreadable_refusals.pop(lane, None)
+            return view
+        except ChainViewStale as exc:
+            if self._new_socket_may_help(lane, exc) and self._stale_view_reconnect_due(
+                "anchor"
+            ):
+                # The endpoint answered, so the library will not fail over by
+                # itself: a new socket would dial the same stale primary again.
+                # Move the choice on first, when there is another endpoint.
+                self._next_endpoint(lane)
+                self._condemn_anchor_lane()
+            raise
+        except TimeoutError as exc:
+            self._condemn_anchor_lane()
+            raise ChainReadTimeout(
+                f"subtensor read 'anchor_chain_view' timed out: {exc}"
+            ) from exc
+        except ChainStateUnavailable:
+            self._note_anchor_raise()
+            raise
+        except Exception as exc:  # noqa: BLE001 - an undated head must HOLD
+            self._note_anchor_raise()
+            raise ChainStateUnavailable(
+                f"cannot read a dated chain view on the signing lane: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+
+    def endpoint_auth_status(self) -> dict[str, bool]:
+        """Whether the endpoint this socket reached has a credential, and got it.
+
+        Two booleans for health and preflight output. Nothing about the
+        credential itself is ever reported.
+        """
+        reader = getattr(self._transport, "handshake_header_status", None)
+        if callable(reader):
+            status = reader()
+            return {
+                "header_configured": bool(status.get("header_configured")),
+                "header_sent": bool(status.get("header_sent")),
+            }
+        return {
+            "header_configured": bool(self._config.endpoint_auth),
+            "header_sent": False,
+        }
+
+    def require_fresh_chain_view(self) -> ChainView:
+        """Return the chain view, or raise `ChainViewStale` with the numbers.
+
+        The limits are the ones the signer enforces, so a caller that holds on this
+        check holds exactly when a signature would be refused. A stale view condemns
+        the socket: the next call opens a new one, which may reach a current node.
+        That happens at most once a minute: a caller that checks every few seconds
+        (the finalizer) must not turn a long outage into a reconnect storm against
+        an endpoint that rate-limits new connections.
+        """
+        self._return_to_primary_if_due("main", "main")
+        try:
+            view = self._fresh_main_view()
+            self._unreadable_refusals.pop("main", None)
+            return view
+        except ChainViewStale as exc:
+            if not (
+                self._new_socket_may_help("main", exc)
+                and self._stale_view_reconnect_due("main")
+            ):
+                raise
+            self._condemned = True
+            # With fallback endpoints configured, ask each of them once before
+            # giving up: a primary that is behind but still answers never fails
+            # over inside the library.
+            refusal = exc
+            for _ in self._config.fallback_endpoints:
+                if not self._next_endpoint("main"):
+                    break
+                self._condemned = True
+                try:
+                    return self._fresh_main_view()
+                except ChainViewStale as again:
+                    refusal = again
+            raise refusal
+        except ChainStateUnavailable:
+            self._note_raise()
+            raise
+        except Exception as exc:  # noqa: BLE001 - an undated head must HOLD
+            self._note_raise()
+            raise ChainStateUnavailable(
+                f"cannot read a dated chain view: {type(exc).__name__}: {exc}"
             ) from exc
 
     def _require_bound_netuid(self, netuid: int) -> None:
@@ -1909,6 +2410,36 @@ class BittensorChainAdapter:
                     " and will be reconnected before the next call"
                 )
                 raise
+            except ChainViewStale as exc:
+                # The signer refused before any bytes existed, so nothing was sent.
+                # This is a definite no-write, never an ambiguous attempt: raising
+                # OSError here would leave a pending intent that nothing can settle.
+                # Condemn the socket so the next call opens a new one, unless the
+                # refusal was a pinned read some node could not answer: that is
+                # per-request routing, and a new socket changes nothing. At most
+                # once a minute, and on the next configured endpoint when there is
+                # one: the primary answered, so the library will not fail over.
+                if self._new_socket_may_help("main", exc) and (
+                    self._stale_view_reconnect_due("main")
+                ):
+                    if not isinstance(exc, NothingSigned):
+                        self._next_endpoint("main")
+                    self._condemned = True
+                self._log.error(
+                    "set_weights not written: the signer refused or nothing was"
+                    " signed; nothing was sent",
+                    extra={"fields": {"reason": exc.reason, **exc.fields}},
+                )
+                prefix = (
+                    NO_WRITE_PREFIX
+                    if isinstance(exc, NothingSigned)
+                    else STALE_CHAIN_VIEW_PREFIX
+                )
+                return SetWeightsResult(
+                    success=False,
+                    block=self._block,
+                    message=f"{prefix} {exc}",
+                )
             except Exception as exc:  # noqa: BLE001 - a RAISE is transport trouble
                 self._note_raise()
                 # The extrinsic may already have been gossiped before the socket
@@ -1958,9 +2489,18 @@ class BittensorChainAdapter:
         # (False, message): the chain answered over a HEALTHY socket — neither
         # increment nor reset the reconnect counter. Map any rate-limit rejection
         # text into a "tempo"-containing message so the weight-setter reschedules.
-        return SetWeightsResult(
-            success=False, block=block, message=_normalize_reject_message(message)
-        )
+        message = _normalize_reject_message(message)
+        rejection = _classify_pool_rejection(message)
+        if rejection is not None and not is_tempo_gate_message(message):
+            # Still a definite rejection: the node answered and nothing landed. But
+            # the reason (a nonce it thinks is spent, a signature over a block it
+            # does not have, an era it thinks is over, a competing pool entry)
+            # depends on which node answered, and the same one would answer the
+            # same way. Reconnect before the next call, and mark the message so the
+            # weight-setter retries soon instead of a full cadence later.
+            self._condemned = True
+            message = f"{POOL_REJECTION_PREFIX} {rejection}: {message}"
+        return SetWeightsResult(success=False, block=block, message=message)
 
     def _submit(
         self, uids: list[int], vals: list[int], version_key: int
@@ -2072,6 +2612,29 @@ class BittensorChainAdapter:
             else:
                 self._anchor_condemned = True
             raise
+        except ChainViewStale as exc:
+            # Refused before signing: nothing durable exists and nothing was sent.
+            # Keep the type so callers can hold. An epoch is waiting for this
+            # signature and its window is short, so the socket is replaced at once,
+            # a few times in a row; after that once a minute, until a prepare
+            # succeeds. Not for a pinned read a node could not answer, which a new
+            # socket does not cure; and a signer that failed by itself gets a new
+            # socket on the same endpoint, because the endpoint was not at fault.
+            lane = self._anchor_lane()
+            if self._new_socket_may_help(lane, exc) and self._prepare_reconnect_due():
+                if not isinstance(exc, NothingSigned):
+                    self._next_endpoint(lane)
+                self._condemn_anchor_lane()
+            raise
+        except AuthorityAnchorRejected as exc:
+            # The node answered, so the socket works. But a rejection that depends
+            # on the node's view would repeat on the same backend, and the hash now
+            # has to be confirmed absent: do both from a new socket.
+            if exc.kind is not None:
+                self._condemn_anchor_lane()
+            else:
+                self._note_anchor_raise()
+            raise
         except Exception as exc:
             if "MaxRetriesExceeded" in {base.__name__ for base in type(exc).__mro__}:
                 if self._anchor_transport_is_shared:
@@ -2103,6 +2666,8 @@ class BittensorChainAdapter:
         if not isinstance(prepared, dict):
             raise TypeError("authority anchor preparation did not return submission evidence")
         _validate_authority_submission(prepared)
+        self._prepare_reconnects = 0
+        self._unreadable_refusals.pop(self._anchor_lane(), None)
         return prepared
 
     async def submit_authority_anchor(self, submission: Mapping[str, Any]) -> None:
@@ -2314,8 +2879,24 @@ class BittensorChainAdapter:
                 except TimeoutError:
                     self._anchor_condemned = True
                     raise
+                except ChainViewStale as exc:
+                    # Refused before signing; nothing was sent. Still an OSError for
+                    # the callers' retry envelopes, but typed so it is never read as
+                    # a lost response.
+                    lane = self._anchor_lane()
+                    if self._new_socket_may_help(
+                        lane, exc
+                    ) and self._stale_view_reconnect_due("anchor"):
+                        if not isinstance(exc, NothingSigned):
+                            self._next_endpoint(lane)
+                        self._condemn_anchor_lane()
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     self._note_anchor_raise()
+                    if _classify_pool_rejection(str(exc)) is not None:
+                        # The pool refused for a reason that depends on the node's
+                        # view; the same backend would refuse again. Reconnect.
+                        self._condemn_anchor_lane()
                     raise OSError(
                         "anchor_commitment transport failure: "
                         f"{type(exc).__name__}: {exc}"
@@ -2790,7 +3371,7 @@ _RATE_LIMIT_MARKERS = ("settingweightstoofast", "too fast", "rate limit", "ratel
 
 def _normalize_reject_message(message: str) -> str:
     low = message.lower()
-    if "tempo" in low:
+    if is_tempo_gate_message(message):
         return message
     if any(marker in low for marker in _RATE_LIMIT_MARKERS):
         return f"tempo gate: chain rate-limit rejection ({message})"
@@ -2942,9 +3523,25 @@ class _RealSubtensorTransport:
         network = config.endpoint or config.network
         # Retrying, timeout-bounded connect: a public endpoint's HTTP 429
         # otherwise produced 139 restarts in 10h.
+        self._endpoint_auth: EndpointAuthTable | None = None
         self._subtensor = self._connect_with_retry(network)
         self._substrate = self._subtensor.substrate
+        self._require_handshake_header_sent()
         self._validate_sdk_contract()
+        # Every signature this transport makes (weights, commitments, authority
+        # anchors) goes through substrate.create_signed_extrinsic. Guard that one
+        # point: no nonce or era is taken from a view that is not shown to be
+        # recent. A read-only transport signs nothing and is left untouched.
+        self._signing_guard = (
+            None
+            if config.read_only
+            else install_signing_guards(
+                self._substrate,
+                policy=config.signing_policy(),
+                clock=time.time,
+                log=self._log,
+            )
+        )
 
     # -- wallet load (fail fast) ---------------------------------------------------
 
@@ -2973,6 +3570,17 @@ class _RealSubtensorTransport:
 
     def _connect_with_retry(self, network: str) -> Any:
         bt = self._bt
+        table = self._config.endpoint_auth_table()
+        if table:
+            # Outside the retry loop on purpose: a library that cannot be made to
+            # send the header is not a transient failure, and connecting without
+            # it would look like a flaky endpoint. This raises instead.
+            self._endpoint_auth = install_handshake_headers(table)
+            # Read every secret once now. A missing file or a malformed key is a
+            # local mistake: it refuses here, in well under a second and naming
+            # the entry and the field, instead of after the whole connect back-off
+            # below.
+            table.check_secrets()
         last: BaseException | None = None
         delay = 1.0
         for attempt in range(1, 9):  # 8 attempts, exp 1->60s backoff
@@ -2993,15 +3601,234 @@ class _RealSubtensorTransport:
                     self._config.connect_timeout_seconds,
                     "connect",
                 )
+            except EndpointAuthError:
+                raise  # a credential problem is not cured by dialing again
             except BaseException as exc:  # noqa: BLE001
                 last = exc
                 self._log.warning(
                     "subtensor connect failed; backing off",
-                    extra={"attempt": attempt, "error": str(exc)},
+                    extra={
+                        "fields": {
+                            "attempt": attempt,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    },
                 )
                 time.sleep(min(60.0, delay))
                 delay *= 2
         raise RuntimeError(f"could not connect subtensor after 8 attempts: {last}")
+
+    @contextmanager
+    def _single_send(self):
+        """Stop the library re-sending a signed extrinsic on the SAME socket.
+
+        The pinned substrate re-sends every payload of a request, the submit
+        included, when the socket is silent for its retry timeout or closes. A
+        second copy of an extrinsic that is already in a block is answered
+        "outdated", which reads as a rejection of a write that landed. With one
+        try per socket, a silent socket raises instead.
+
+        This is not "sent once" when fallback endpoints are configured. The
+        library's failover wrapper catches that raise, connects to the next
+        endpoint and calls the submit again there, whatever `max_retries` says, so
+        the same signed bytes can still reach the chain twice. That is not
+        prevented here; its outcomes are handled: "already imported" is read
+        back, and "temporarily banned" and "outdated" are settled by looking for
+        the signed hash in finalized blocks (`_settle_signed_write`) before
+        anything is called a rejection. Only the authority anchor's own submit
+        (`submit_authority_anchor`) really sends once: it goes through the
+        library's unwrapped request primitive.
+        """
+        substrate = self._substrate
+        missing = object()
+        previous = getattr(substrate, "max_retries", missing)
+        if previous is not missing:
+            substrate.max_retries = 1
+        try:
+            yield
+        finally:
+            if previous is not missing:
+                substrate.max_retries = previous
+
+    def _finalized_inclusion(self, txid: str, block: int) -> tuple[bool, str] | None:
+        """Whether this exact hash is in finalized block `block`, and how it ran.
+
+        None when it is not there. Otherwise `(executed successfully, error text)`:
+        an extrinsic that was included but whose execution failed consumed its
+        nonce and wrote nothing, which is a different fact from "not included".
+        """
+        block_hash, token = self._authority_canonical_block_hash(block, finalized_only=True)
+        extrinsics = self._substrate.get_extrinsics(block_hash=block_hash)
+        if extrinsics is None:
+            raise LookupError(f"block {block} has no readable extrinsics")
+        for extrinsic in extrinsics:
+            if "0x" + bytes(extrinsic.extrinsic_hash).hex() != txid:
+                continue
+            receipt = self._substrate.retrieve_extrinsic_by_hash(block_hash, txid)
+            succeeded = receipt.is_success
+            if not isinstance(succeeded, bool):
+                raise LookupError(f"block {block} holds the extrinsic with no readable result")
+            detail = "" if succeeded else _safe_dispatch_error_text(
+                getattr(receipt, "error_message", None)
+            )
+            self._require_authority_connection(token)
+            return succeeded, detail
+        self._require_authority_connection(token)
+        return None
+
+    def _settle_signed_write(
+        self, signed_before: int | None, *, answer: str
+    ) -> tuple[str, str] | None:
+        """Find out what became of the extrinsic just signed, by its hash.
+
+        Used when the node's answer does not say: "temporarily banned" (given both
+        for a nonce already in the pool and for bytes already in a block) and
+        "outdated" (given both for a spent nonce and for a second copy of bytes
+        already in a block). Waits, for a bounded time, until FINALIZED state has
+        moved past the nonce that was signed, then looks for the signed hash in
+        every finalized block after the finalized block it was signed from. The
+        search does not start at the best head of that view: a best head can sit
+        on a fork that loses, and a block at or below its height can still come
+        to hold the extrinsic.
+
+        - `("landed", ...)`: found, executed successfully;
+        - `("failed", ...)`: found, but its execution failed: the nonce is spent
+          and nothing was written;
+        - `("absent", ...)`: in none of those blocks, and the account nonce has
+          passed ours: another extrinsic of this account took the nonce, so this
+          one can never be included;
+        - None for anything else (no signature of ours, state not there yet, too
+          many blocks to search completely, a read that fails): the caller keeps
+          the outcome unknown.
+
+        Runs on the calling thread AFTER the SDK lock of the write is released.
+        The adapter still holds this transport's call lock for the whole write, so
+        no other adapter call uses the socket meanwhile.
+        """
+        guard = getattr(self, "_signing_guard", None)
+        signed = getattr(guard, "last_signed", None)
+        if (
+            signed_before is None
+            or guard is None
+            or guard.signatures == signed_before
+            or not _settleable(signed)
+        ):
+            return None
+        txid, nonce = str(signed["hash"]), int(signed["nonce"])
+        start = int(signed["finalized_block"])
+        deadline = time.monotonic() + _BANNED_SETTLE_SECONDS
+        substrate = self._substrate
+        try:
+            while True:
+                head = substrate.get_chain_finalised_head()
+                finalized = int(substrate.get_block_number(block_hash=head))
+                raw = substrate.query(
+                    module="System", storage_function="Account",
+                    params=[signed["address"]], block_hash=head,
+                )
+                state_nonce = int(getattr(raw, "value", raw)["nonce"])
+                if state_nonce > nonce and finalized > start:
+                    first = max(start + 1, finalized - _BANNED_SETTLE_MAX_BLOCKS + 1)
+                    for block in range(first, finalized + 1):
+                        found = self._finalized_inclusion(txid, block)
+                        if found is None:
+                            continue
+                        if found[0]:
+                            return "landed", (
+                                f"signed extrinsic {txid} found in finalized block {block}"
+                            )
+                        return "failed", (
+                            f"signed extrinsic {txid} was included in finalized block "
+                            f"{block} but its execution failed"
+                            + (f" ({found[1]})" if found[1] else "")
+                            + ": its nonce is spent and nothing was written"
+                        )
+                    if first > start + 1:
+                        return None  # too far back to search completely
+                    return "absent", (
+                        f"the signed extrinsic is in none of the finalized blocks "
+                        f"{first}..{finalized} and the account nonce has passed {nonce}: "
+                        "the nonce was taken by another extrinsic"
+                    )
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(_BANNED_SETTLE_POLL_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - undecided stays undecided
+            self._log.warning(
+                f"could not settle {answer} answer by hash; the outcome stays unknown",
+                extra={"fields": {"error": f"{type(exc).__name__}: {exc}"}},
+            )
+            return None
+
+    def _signature_count(self) -> int | None:
+        guard = getattr(self, "_signing_guard", None)
+        return None if guard is None else guard.signatures
+
+    def _last_signed_hash_known(self, signed_before: int | None) -> bool:
+        """Whether this write signed something whose hash can be looked for."""
+        guard = getattr(self, "_signing_guard", None)
+        return (
+            signed_before is not None
+            and guard is not None
+            and guard.signatures != signed_before
+            and _settleable(getattr(guard, "last_signed", None))
+        )
+
+    def _raise_if_nothing_signed(
+        self, signed_before: int | None, error: BaseException
+    ) -> None:
+        """Type a failed write as a definite no-write when it signed nothing.
+
+        Every extrinsic this transport can send is signed through the guard, which
+        counts its signatures. If the count did not move during an SDK write, no
+        signed bytes existed, so nothing can have been sent, whatever failed: the
+        commit-reveal probe, a read the SDK makes before it signs, a dropped
+        socket. Raising it untyped would record an ambiguous attempt and leave a
+        pending intent for a write that was never made.
+        """
+        if signed_before is None or isinstance(error, ChainViewStale):
+            return
+        if self._signature_count() != signed_before:
+            return  # something was signed: its fate really is unknown
+        raise NothingSigned(
+            "failed_before_signing",
+            "the write failed before any extrinsic was signed, so nothing was "
+            f"sent: {type(error).__name__}: {error}",
+        ) from error
+
+    def _dialed_endpoint(self) -> str:
+        return str(
+            getattr(self._substrate, "url", None)
+            or getattr(self._substrate, "chain_endpoint", None)
+            or ""
+        )
+
+    def dialed_endpoint(self) -> str:
+        """The URL this socket is connected to (the adapter logs only its origin)."""
+        return self._dialed_endpoint()
+
+    def handshake_header_status(self) -> dict[str, bool]:
+        """Two booleans about the endpoint this socket dialed; never a value."""
+        table = getattr(self, "_endpoint_auth", None)
+        url = self._dialed_endpoint()
+        configured = self._config.endpoint_auth_table().configured_for(url)
+        return {
+            "header_configured": configured,
+            "header_sent": bool(table is not None and table.sent_to(url)),
+        }
+
+    def _require_handshake_header_sent(self) -> None:
+        """Refuse a socket that was opened without its configured credential."""
+        status = self.handshake_header_status()
+        if status["header_configured"] and not status["header_sent"]:
+            try:
+                self._subtensor.close()
+            finally:
+                raise EndpointAuthError(
+                    "refusing to use this chain connection: chain.endpoint_auth has "
+                    "an entry for the endpoint it reached, but no handshake header "
+                    "was sent to it"
+                )
 
     def _validate_sdk_contract(self) -> None:
         """Fail at startup if the installed SDK cannot honor our safety kwargs.
@@ -3099,25 +3926,28 @@ class _RealSubtensorTransport:
             missing = [name for name in params if name not in names]
             if missing:
                 problems.append(f"{label} lacks {', '.join(missing)}")
+        # With fallback endpoints the SDK builds a failover substrate whose public
+        # methods are `(*args, **kwargs)` wrappers. `substrate_method` returns the
+        # library's own method behind the wrapper, so the names can be checked.
         for label, method, params in (
             (
                 "SubstrateInterface.get_chain_finalised_head",
-                getattr(self._substrate, "get_chain_finalised_head", None),
+                substrate_method(self._substrate, "get_chain_finalised_head"),
                 (),
             ),
             (
                 "SubstrateInterface.get_chain_head",
-                getattr(self._substrate, "get_chain_head", None),
+                substrate_method(self._substrate, "get_chain_head"),
                 (),
             ),
             (
                 "SubstrateInterface.get_block_number",
-                getattr(self._substrate, "get_block_number", None),
+                substrate_method(self._substrate, "get_block_number"),
                 ("block_hash",),
             ),
             (
                 "SubstrateInterface.get_block_hash",
-                getattr(self._substrate, "get_block_hash", None),
+                substrate_method(self._substrate, "get_block_hash"),
                 # async-substrate-interface 2.2.1 names this positional height
                 # ``block_id`` (not substrate-interface's historical
                 # ``block_number`` spelling).  The release dependency probe
@@ -3126,12 +3956,12 @@ class _RealSubtensorTransport:
             ),
             (
                 "SubstrateInterface.query",
-                getattr(self._substrate, "query", None),
+                substrate_method(self._substrate, "query"),
                 ("module", "storage_function", "params", "block_hash"),
             ),
             (
                 "SubstrateInterface.query_map",
-                getattr(self._substrate, "query_map", None),
+                substrate_method(self._substrate, "query_map"),
                 (
                     "module",
                     "storage_function",
@@ -3153,6 +3983,14 @@ class _RealSubtensorTransport:
             missing = [name for name in params if name not in names]
             if missing:
                 problems.append(f"{label} lacks {', '.join(missing)}")
+        if not self._config.read_only:
+            # The signing-view guard wraps these two methods; a library that moved
+            # them must stop the process here, not sign unguarded.
+            problems.extend(
+                problem
+                for problem in signing_seam_problems(self._substrate)
+                if problem not in problems
+            )
         if problems:
             raise RuntimeError(
                 "installed bittensor SDK is incompatible with vidaio's fail-closed "
@@ -3198,6 +4036,19 @@ class _RealSubtensorTransport:
             return int(block_number)
 
         return int(self._rpc(_read, "finalized_block"))
+
+    def chain_view(self) -> ChainView:
+        """Best and finalized heads, each dated by `Timestamp.Now` at its own hash."""
+        return self._rpc(
+            lambda: read_chain_view(self._substrate, clock=time.time), "chain_view"
+        )
+
+    def fresh_chain_view(self, policy: SigningGuardPolicy) -> ChainView:
+        """A view that passed `policy`, after bounded re-reads, inside one RPC bound."""
+        return self._rpc(
+            lambda: read_fresh_chain_view(self._substrate, policy, clock=time.time),
+            "fresh_chain_view",
+        )
 
     def _require_archive_block(self, block_number: int) -> None:
         """Prove a historical height resolves before an SDK query can fall back to head."""
@@ -3318,21 +4169,71 @@ class _RealSubtensorTransport:
         )
         if version_key:  # 0 -> omit -> SDK default version_as_int
             kwargs["version_key"] = version_key
-        with self._sdk_lock:
-            # Probe under the SAME SDK serialization lane immediately before the
-            # write. In CRv4 mode a successful response means only that the
-            # timelocked commitment finalized; it does not mean ``Weights`` changed.
-            commit_reveal = self._subtensor.commit_reveal_enabled(netuid=netuid)
-            if not isinstance(commit_reveal, bool):
-                raise RuntimeError(
-                    "Subtensor.commit_reveal_enabled returned "
-                    f"{type(commit_reveal).__name__}, not bool"
-                )
-            raw_response = self._subtensor.set_weights(**kwargs)
+        with self._sdk_lock, self._single_send():
+            signed_before = self._signature_count()
+            connection = self._authority_connection_token()
+            try:
+                # Probe under the SAME SDK serialization lane immediately before the
+                # write. In CRv4 mode a successful response means only that the
+                # timelocked commitment finalized; it does not mean ``Weights``
+                # changed.
+                commit_reveal = self._subtensor.commit_reveal_enabled(netuid=netuid)
+                if not isinstance(commit_reveal, bool):
+                    raise RuntimeError(
+                        "Subtensor.commit_reveal_enabled returned "
+                        f"{type(commit_reveal).__name__}, not bool"
+                    )
+                raw_response = self._subtensor.set_weights(**kwargs)
+            except Exception as exc:  # noqa: BLE001 - re-raised, typed when provable
+                self._raise_if_nothing_signed(signed_before, exc)
+                raise
             outcome = _parse_chain_result(raw_response)
+            replayed = self._authority_connection_token() != connection
+        _raise_signing_refusal(raw_response)
         if outcome.transport_error is not None:
+            self._raise_if_nothing_signed(signed_before, outcome.transport_error)
+            if _is_temporarily_banned(outcome.transport_error, outcome.message):
+                settled = self._settle_signed_write(
+                    signed_before, answer="a 'temporarily banned'"
+                )
+                if settled is not None:
+                    kind, detail = settled
+                    if kind == "absent":
+                        # Worded without the node's "temporarily": that word holds
+                        # "tempo", and this verdict is not the tempo gate.
+                        detail = f"pool answer 1012 (banned): {detail}"
+                    return kind == "landed", detail, commit_reveal
             raise outcome.transport_error
         message = outcome.message
+        if (
+            not outcome.success
+            and _classify_pool_rejection(outcome.message) == "stale_nonce"
+            and (signed_before is None or self._signature_count() != signed_before)
+        ):
+            # "Outdated" is what a node says about a spent nonce, and also about a
+            # SECOND copy of bytes whose first copy is already in a block (the
+            # library, or a gateway in front of the node, sent them twice). It
+            # proves nothing against the first copy, so the signed hash decides:
+            # in a finalized block, it landed; in none with the nonce passed, it
+            # is the definite rejection it looks like; undecided, the caller
+            # reads the chain back instead of settling a rejection.
+            settled = self._settle_signed_write(signed_before, answer="an 'outdated'")
+            if settled is not None:
+                kind, detail = settled
+                if kind != "absent":
+                    return kind == "landed", detail, commit_reveal
+            elif replayed:
+                raise OSError(
+                    "the node answered that the transaction is outdated after the "
+                    "connection changed during the write; an earlier copy of the same "
+                    "signed extrinsic may be in a block"
+                )
+            elif self._last_signed_hash_known(signed_before):
+                raise OSError(
+                    "the node answered that the transaction is outdated and the "
+                    "signed extrinsic could not be settled by its hash; an earlier "
+                    "copy of the same signed extrinsic may be in a block"
+                )
         if (
             not outcome.success
             and not message
@@ -3496,9 +4397,36 @@ class _RealSubtensorTransport:
                         f"({target}, {value})"
                     )
                 decoded[target] = float(value)
-            return SubmittedWeights(weights=decoded, block=last_update)
+            return SubmittedWeights(
+                weights=decoded,
+                block=last_update,
+                finalized_block=finalized_number,
+                finalized_time=self._block_time_at(block_hash),
+            )
 
         return self._rpc(_read, "submitted_weights_at_finalized_head")
+
+    def _block_time_at(self, block_hash: str) -> datetime | None:
+        """`Timestamp.Now` at one block hash, or None when it cannot be read.
+
+        Dates a finalized proof. The date only ever ADDS evidence (the
+        weight-setter needs it before it may conclude that a commit-reveal write
+        was lost), so a failed read leaves it out instead of failing the proof it
+        belongs to.
+        """
+        try:
+            raw = self._substrate.query(
+                module="Timestamp",
+                storage_function="Now",
+                params=[],
+                block_hash=block_hash,
+            )
+            millis = getattr(raw, "value", raw)
+            if isinstance(millis, bool) or not isinstance(millis, int) or millis <= 0:
+                return None
+            return datetime.fromtimestamp(millis / 1000.0, tz=timezone.utc)
+        except Exception:  # noqa: BLE001 - an undated proof proves less, never more
+            return None
 
     def pending_timelocked_commit(self, netuid: int, hotkey: str) -> bool:
         """Scan every CRv4 epoch bucket at one pinned head for ``hotkey``.
@@ -3759,6 +4687,15 @@ class _RealSubtensorTransport:
             start = substrate.get_block_number(substrate.get_chain_head())
             if isinstance(start, bool) or not isinstance(start, int) or start < 0:
                 raise ValueError("authority anchor preparation read an invalid best head")
+            guard = getattr(self, "_signing_guard", None)
+            view = guard.last_view if guard is not None else None
+            if view is not None:
+                # This second head read is unpinned and may be answered by a node
+                # behind the one the signature was checked against. The head only
+                # moves forward, so never report less than the verified best head:
+                # a low submit_block would understate both the dispatch-deadline
+                # check and the start of the expiry search.
+                start = max(start, view.chain.best_block)
             result = {
                 "extrinsic_hash": txid,
                 "extrinsic_hex": str(extrinsic.data),
@@ -3767,6 +4704,10 @@ class _RealSubtensorTransport:
                 "nonce": nonce,
                 "mortal_era": mortal_era,
             }
+            if view is not None:
+                # What the signature was based on, kept with the durable evidence so
+                # a lost anchor can be explained afterwards.
+                result["signing_view"] = view.as_evidence()
             _validate_authority_submission(result)
             return result
 
@@ -3793,9 +4734,40 @@ class _RealSubtensorTransport:
                         "rpc_request", "author_submitExtrinsic", [submission["extrinsic_hex"]]
                     )
                 ])
-                rows = response.get("rpc_request") if isinstance(response, Mapping) else None
-                if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping):
+                raw_rows = response.get("rpc_request") if isinstance(response, Mapping) else None
+                # The pinned library answers with a deque of responses per request
+                # (a bounded collections.deque, not a list). Requiring a list here
+                # meant the node's answer was never read: every send, accepted or
+                # refused, was logged as "malformed" and learned only by expiry.
+                rows = (
+                    list(raw_rows)
+                    if isinstance(raw_rows, Sequence)
+                    and not isinstance(raw_rows, (str, bytes, bytearray))
+                    else None
+                )
+                if rows is None or len(rows) != 1 or not isinstance(rows[0], Mapping):
                     raise OSError("authority anchor submit acknowledgement is malformed; hash remains pending")
+                error = rows[0].get("error")
+                if error is not None:
+                    code, reason = _rpc_error_code_and_reason(error)
+                    if code == _POOL_ALREADY_IMPORTED or "already imported" in reason.lower():
+                        # The node already holds these exact bytes: an earlier copy
+                        # of this send reached it. That acknowledges this hash.
+                        return
+                    if code == _POOL_TEMPORARILY_BANNED or "temporarily banned" in reason.lower():
+                        # Seen for two opposite facts: another extrinsic took this
+                        # nonce, or these bytes are already in a block. Neither a
+                        # rejection nor an acknowledgement: the hash stays pending
+                        # and only confirmation by hash decides. Never resent.
+                        raise OSError(
+                            "authority anchor submit was answered 'temporarily "
+                            f"banned' (code {code}): the bytes may already be "
+                            "included, or another extrinsic took the nonce; hash "
+                            "remains pending"
+                        )
+                    raise AuthorityAnchorRejected(
+                        str(submission["extrinsic_hash"]), code, reason
+                    )
                 if rows[0].get("result") != submission["extrinsic_hash"]:
                     raise OSError("authority anchor submit did not acknowledge the signed hash; hash remains pending")
             finally:
@@ -3912,19 +4884,26 @@ class _RealSubtensorTransport:
         # data.encode() itself, so `data` MUST be a str — the adapter decodes the
         # ascii anchor bytes to a str before this seam (review critical; passing bytes
         # raised before submission and no anchor was ever published).
-        with self._sdk_lock:
-            result = self._subtensor.set_commitment(
-                wallet=self._wallet,
-                netuid=netuid,
-                data=payload,
-                mev_protection=False,
-                raise_error=False,
-                wait_for_inclusion=True,
-                wait_for_finalization=True,
-                wait_for_revealed_execution=True,
-            )
+        with self._sdk_lock, self._single_send():
+            signed_before = self._signature_count()
+            try:
+                result = self._subtensor.set_commitment(
+                    wallet=self._wallet,
+                    netuid=netuid,
+                    data=payload,
+                    mev_protection=False,
+                    raise_error=False,
+                    wait_for_inclusion=True,
+                    wait_for_finalization=True,
+                    wait_for_revealed_execution=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - re-raised, typed when provable
+                self._raise_if_nothing_signed(signed_before, exc)
+                raise
+        _raise_signing_refusal(result)
         outcome = _parse_chain_result(result)
         if outcome.transport_error is not None:
+            self._raise_if_nothing_signed(signed_before, outcome.transport_error)
             raise outcome.transport_error
         if not outcome.success:
             raise OSError(f"set_commitment rejected: {outcome.message}")
@@ -4198,6 +5177,19 @@ def _safe_dispatch_error_text(raw_error: object) -> str:
     return "; ".join(fragments)[:256]
 
 
+def _raise_signing_refusal(response: Any) -> None:
+    """Re-raise a signer refusal the SDK caught and stored on its response.
+
+    With `raise_error=False` the SDK returns any exception from signing on
+    `response.error`. Both writers wait for inclusion and finalization, and on that
+    path the SDK signs only before it submits, so a `ChainViewStale` here means no
+    extrinsic was sent. It must reach the adapter typed, not as a rejection text.
+    """
+    error = getattr(response, "error", None)
+    if isinstance(error, ChainViewStale):
+        raise error
+
+
 def _parse_chain_result(result: Any) -> _ChainOutcome:
     """Classify an SDK write result WITHOUT ever inferring an implicit success.
 
@@ -4245,6 +5237,88 @@ def _parse_chain_result(result: Any) -> _ChainOutcome:
     )
 
 
+#: JSON-RPC code of the transaction pool's "Transaction Already Imported".
+_POOL_ALREADY_IMPORTED = 1013
+#: "Transaction is temporarily banned": the answer to a second extrinsic with a
+#: nonce already in the pool AND to a re-send of an extrinsic already in a block.
+_POOL_TEMPORARILY_BANNED = 1012
+#: After a "temporarily banned" answer on an SDK write, how long to wait for
+#: finalized state to show which of the two it was, and how often to look.
+_BANNED_SETTLE_SECONDS = 60.0
+_BANNED_SETTLE_POLL_SECONDS = 3.0
+_BANNED_SETTLE_MAX_BLOCKS = 64
+
+#: Pool rejections whose cause is the answering node's view of the chain, by the
+#: text the node (and the SDK around it) reports. Matched on the lowered message.
+_VIEW_DEPENDENT_POOL_REJECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("stale_nonce", ("transaction is outdated", "transaction is stale")),
+    ("bad_proof", ("bad signature", "bad proof", "badproof")),
+    ("ancient_birth", ("ancient birth",)),
+    ("priority_too_low", ("priority is too low",)),
+    # Our own verdict after a "temporarily banned" answer was settled by looking
+    # for the signed hash (`_settle_signed_write`): the nonce went to another
+    # extrinsic of this account.
+    ("nonce_taken", ("nonce was taken by another extrinsic",)),
+)
+
+
+def _settleable(signed: Any) -> bool:
+    """Whether a guard's record of its last signature can be searched for."""
+    if not isinstance(signed, Mapping) or not signed.get("hash"):
+        return False
+    return all(
+        isinstance(signed.get(key), int) and not isinstance(signed.get(key), bool)
+        for key in ("nonce", "finalized_block")
+    )
+
+
+def _is_temporarily_banned(error: BaseException | None, message: str = "") -> bool:
+    text = f"{error} {message}".lower()
+    return "temporarily banned" in text or "custom type(1012)" in text
+
+
+def _classify_pool_rejection(message: str) -> str | None:
+    """Name a pool rejection that depends on which node's view judged the extrinsic.
+
+    A nonce the node thinks is spent, a signature over an era block it does not
+    have, an era it thinks is over, or an entry competing with one it already
+    holds: each is a definite rejection (never ambiguous), and each can differ
+    between a current node and one that is behind. Callers keep the rejection and
+    reconnect, so the next attempt is not judged by the same backend. Anything else
+    (fees, call filters, dispatch errors) returns None and is handled as before.
+    """
+    low = message.lower()
+    for kind, markers in _VIEW_DEPENDENT_POOL_REJECTIONS:
+        if any(marker in low for marker in markers):
+            return kind
+    return None
+
+
+def _rpc_error_code_and_reason(error: object) -> tuple[int | None, str]:
+    """The integer code and a short, clean reason from a JSON-RPC error object."""
+    if not isinstance(error, Mapping):
+        return None, "malformed error object"
+    raw_code = error.get("code")
+    code = (
+        raw_code
+        if isinstance(raw_code, int) and not isinstance(raw_code, bool)
+        else None
+    )
+    parts: list[str] = []
+    for key in ("message", "data"):
+        value = error.get(key)
+        if not isinstance(value, str):
+            continue
+        clean = "".join(
+            char
+            for char in " ".join(value.split())
+            if char.isalnum() or char in " ._:/-[]()"
+        )
+        if clean:
+            parts.append(clean[:96])
+    return code, ": ".join(parts) or "no reason given"
+
+
 def _is_ambiguous_transport_error(error: BaseException) -> bool:
     """Whether an SDK-caught exception leaves extrinsic inclusion ambiguous.
 
@@ -4254,6 +5328,10 @@ def _is_ambiguous_transport_error(error: BaseException) -> bool:
     every ``BaseException`` into UNKNOWN: preserve explicit rejection semantics.
     Unknown exception classes deliberately bias to ambiguity/readback.
     """
+    if isinstance(error, ChainViewStale):
+        # The signer refused before any bytes existed. Reading this as ambiguous
+        # would leave a pending intent for a write that was never made.
+        return False
     if isinstance(error, (TypeError, ValueError, AssertionError)):
         return False  # definite local validation/encoding failure, before gossip
 
@@ -4266,6 +5344,11 @@ def _is_ambiguous_transport_error(error: BaseException) -> bool:
     # commits answered this way were each on chain at the reported block, yet
     # were abandoned as rejections. Read the chain back instead.
     if "already imported" in message:
+        return True
+    # "Temporarily banned" (1012) is what a node answers both to a second extrinsic
+    # for a nonce already in its pool and to a re-send of one already in a block.
+    # It can mean "landed", so it is never a rejection by itself.
+    if _is_temporarily_banned(error):
         return True
 
     mro_names = {base.__name__ for base in type(error).__mro__}

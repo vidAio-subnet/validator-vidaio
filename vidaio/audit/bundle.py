@@ -46,9 +46,9 @@ class CompetitionItemBinding(BaseModel):
 
     Upscaling items carry their factor (and v2 geometry); object-removal items carry
     the mask stream index of their two-stream input instead; frame-interpolation items
-    carry their frame factor.  Exactly one of the three is present; the absent keys are
-    omitted from the canonical bytes so every bundle published before a track existed
-    keeps its digest.
+    carry their frame factor; dubbing items carry the language they are dubbed into.
+    Exactly one of the four is present; the absent keys are omitted from the canonical
+    bytes so every bundle published before a track existed keeps its digest.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -65,6 +65,9 @@ class CompetitionItemBinding(BaseModel):
     mask_stream_index: Literal[1] | None = None
     #: Frame interpolation: output frames per input frame interval.
     frame_factor: Literal[2] | None = None
+    #: Dubbing: the language the item is dubbed into. ``input_sha256`` is then the
+    #: served bundle and ``reference_sha256`` the scoring bundle of the item.
+    dubbing_language: str | None = Field(default=None, min_length=2, max_length=64)
     item_commitment: str = Field(pattern=SHA256_HEX_PATTERN)
 
     @property
@@ -73,6 +76,8 @@ class CompetitionItemBinding(BaseModel):
             return "removal"
         if self.frame_factor is not None:
             return "interpolation"
+        if self.dubbing_language is not None:
+            return "dubbing"
         return "upscaling"
 
     @model_validator(mode="after")
@@ -83,17 +88,20 @@ class CompetitionItemBinding(BaseModel):
             )
         present = [
             name
-            for name in ("upscale_factor", "mask_stream_index", "frame_factor")
+            for name in ("upscale_factor", "mask_stream_index", "frame_factor", "dubbing_language")
             if getattr(self, name) is not None
         ]
         if len(present) != 1:
             raise ValueError(
                 "competition item binding carries exactly one of upscale_factor "
-                "(upscaling), mask_stream_index (removal) or frame_factor (interpolation)"
+                "(upscaling), mask_stream_index (removal), frame_factor (interpolation) "
+                "or dubbing_language (dubbing)"
             )
-        if (self.mask_stream_index is not None or self.frame_factor is not None) and (
-            self.target_width is not None or self.target_height is not None
-        ):
+        if (
+            self.mask_stream_index is not None
+            or self.frame_factor is not None
+            or self.dubbing_language is not None
+        ) and (self.target_width is not None or self.target_height is not None):
             raise ValueError(f"{self.kind} item binding cannot carry target geometry")
         if (self.target_width is None) != (self.target_height is None):
             raise ValueError(
@@ -119,6 +127,8 @@ class CompetitionItemBinding(BaseModel):
             payload.pop("mask_stream_index", None)
         if self.frame_factor is None:
             payload.pop("frame_factor", None)
+        if self.dubbing_language is None:
+            payload.pop("dubbing_language", None)
         if self.upscale_factor is None:
             payload.pop("upscale_factor", None)
         return payload

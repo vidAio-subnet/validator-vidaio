@@ -28,11 +28,13 @@ from vidaio.competition.manifest import (
     validate_against_config,
 )
 from vidaio.competition.item_commitment import (
+    DUBBING_ITEM_COMMITMENT_DOMAIN,
     EVALUATION_ITEM_COMMITMENT_DOMAIN,
     INTERPOLATION_FRAME_FACTOR,
     INTERPOLATION_ITEM_COMMITMENT_DOMAIN,
     REMOVAL_ITEM_COMMITMENT_DOMAIN,
     REMOVAL_MASK_STREAM_INDEX,
+    dubbing_item_commitment,
     evaluation_item_commitment,
     evaluation_item_preimage,
     interpolation_item_commitment,
@@ -81,6 +83,8 @@ __all__ = [
     "REMOVAL_ITEM_COMMITMENT_DOMAIN",
     "REMOVAL_MASK_STREAM_INDEX",
     "removal_item_commitment",
+    "DUBBING_ITEM_COMMITMENT_DOMAIN",
+    "dubbing_item_commitment",
     "Phase",
     "RUNNING_PHASES",
     "TERMINAL_PHASES",

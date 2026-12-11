@@ -41,6 +41,7 @@ from vidaio.audit.recompute import (
     ArtifactPayload,
     RecomputedScore,
     ContentRecomputeUnavailable,
+    MeasurementUnavailable,
     _orchestrator_zero_identity,
 )
 from vidaio.audit.store import ArtifactKind
@@ -51,11 +52,13 @@ from vidaio.challenge.commitment import (
 )
 from vidaio.challenge.dag import UPSCALE_FACTORS, build_dag, dag_rng_from_seed
 from vidaio.competition.item_commitment import (
+    dubbing_item_commitment,
     evaluation_item_commitment,
     interpolation_item_commitment,
     removal_item_commitment,
 )
 from vidaio.scoring import (
+    TRACK_DUBBING,
     TRACK_INTERPOLATION,
     TRACK_REMOVAL,
     TRACK_UPSCALING,
@@ -68,7 +71,8 @@ from vidaio.scoring import (
     duplicate_witness_from_packet,
     is_duplicate_identity,
 )
-from vidaio.scoring.backends_real import NotConfiguredError
+from vidaio.scoring.backends_real import MediaToolError, NotConfiguredError
+from vidaio.scoring.dubbing_formula import DubbingRules, rules_json
 from vidaio.scoring.streaming import StreamingRules
 from vidaio.core.logging import get_logger, log_fields
 from vidaio.scoring_worker import (
@@ -105,6 +109,18 @@ def _is_validator_zero_identity(identity: object) -> bool:
 
 
 _LOG = get_logger(__name__)
+
+
+#: Refusals of the dubbing pipeline that mean "this machine cannot make the measurement",
+#: not "the packet is wrong": the auditor records a SKIP for them.
+_DUBBING_CANNOT_MEASURE = frozenset(
+    {
+        "dubbing_runtime_mismatch",
+        "dubbing_original_mismatch",
+        "dubbing_original_stale",
+        "dubbing_measurement_failed",
+    }
+)
 
 
 class RecomputeUnavailable(Exception):
@@ -340,6 +356,23 @@ class RealScoreRecomputer:
         ):
             return None
         track = track if track is not None else self._track(artifacts)
+        if track == TRACK_DUBBING:
+            # The measurement is an external tool in an environment of its own. An
+            # auditor without it, or with one that cannot be identified, cannot
+            # recompute anything of the track: a SKIP, decided without touching media.
+            dubbing = getattr(self._backends, "dubbing", None)
+            if dubbing is None:
+                return (
+                    "dubbing item requires the dubbing measurement environment, which is "
+                    "not configured on this auditor (honest refusal, never a false CLEAN)"
+                )
+            try:
+                dubbing.runtime_commitment()
+            except Exception as exc:  # noqa: BLE001 - whatever stops the tool being identified
+                return (
+                    "dubbing item requires the dubbing measurement environment, which "
+                    f"cannot be identified on this auditor: {str(exc)[:200]}"
+                )
         if (
             track == TRACK_UPSCALING
             and not self._pieapp_available()
@@ -380,6 +413,9 @@ class RealScoreRecomputer:
 
         reason = self.unsupported_reason(bundle, artifacts)
         if reason is not None:
+            if self._track(artifacts) == TRACK_DUBBING:
+                # a skipped check for whoever calls the recompute without the probe
+                raise MeasurementUnavailable(reason)
             raise RecomputeUnavailable(reason)
 
         try:
@@ -421,13 +457,40 @@ class RealScoreRecomputer:
             try:
                 item = self._score_with_scratch_wait(request)
             except NotConfiguredError as exc:
+                if track == TRACK_DUBBING:
+                    # no measurement tool here, or one that cannot be identified
+                    raise MeasurementUnavailable(
+                        f"this auditor has no dubbing measurement environment: {exc}"
+                    ) from exc
                 # An unconfigured backend surfaced only once the pipeline ran (e.g.
                 # a deliberately injected refusal backend) — the SAME honest
                 # refusal as the worker's 501, mapped to a SKIP by the auditor.
                 raise RecomputeUnavailable(
                     f"scoring backend not configured: {exc}"
                 ) from exc
+            except MediaToolError as exc:
+                if track != TRACK_DUBBING:
+                    raise
+                # Dubbing lays nothing an entry's bytes can cause at a tool's door: what
+                # is left to raise this is the auditor's own machine (its decoder failed
+                # on the item's own stem, or its own working copy was lost)
+                raise MeasurementUnavailable(
+                    f"this auditor's own tools failed on the item, not on the entry: {str(exc)[:300]}"
+                ) from exc
             except ScoreRejected as exc:
+                if track == TRACK_DUBBING and exc.payload.get("error") in _DUBBING_CANNOT_MEASURE:
+                    # Dubbing: this auditor cannot make the measurement the packet was
+                    # made with. Its measurement environment is another one than the
+                    # competition committed to, its tool does not run, or it does not
+                    # measure the item's own original as the item's sealed measurement
+                    # states it. None of these says anything about the packet: the same
+                    # honest refusal as an unconfigured backend, a SKIP with the reason,
+                    # never a FAIL (and never a PASS).
+                    raise MeasurementUnavailable(
+                        "this auditor cannot measure the item as the competition does: "
+                        f"{exc.payload.get('error')}: "
+                        f"{str(exc.payload.get('detail') or exc.payload)[:300]}"
+                    ) from exc
                 # The pipeline typed-rejected the reconstructed request (e.g. an
                 # unsupported track) — an engine-level recompute failure, surfaced
                 # as RECOMPUTE_ERROR by verify_bundle.
@@ -435,6 +498,22 @@ class RealScoreRecomputer:
                     f"recompute rejected the item: {exc.payload}"
                 ) from exc
 
+        if (
+            track == TRACK_DUBBING
+            and packet.get("breakdown") is not None
+            and any(
+                getattr(v.code, "value", v.code) == "VOICE_TRACK_UNMEASURABLE"
+                for v in getattr(item, "violations", ())
+            )
+        ):
+            # The packet's measurement ran; this auditor's own runs of the tool failed on
+            # the same track (out of time on a slower machine, or fell over), while it
+            # measured the item's original in between. That is this machine's inability,
+            # not a finding against the packet: a skipped check, never a dispute.
+            raise MeasurementUnavailable(
+                "this auditor's measurement tool failed on the track the packet measured "
+                f"({item.metrics.get('dub_tool_failure')}): its own machine, not the packet"
+            )
         metrics = {
             k: float(v)
             for k, v in item.metrics.items()
@@ -1038,6 +1117,49 @@ class RealScoreRecomputer:
                         "interpolation reference/input do not match the committed manifest item"
                     )
                 return {"frame_factor": binding.frame_factor}
+            if packet_track == TRACK_DUBBING:
+                binding = getattr(bundle, "competition_item", None)
+                if binding is None or binding.dubbing_language is None:
+                    raise RuntimeError(
+                        "dubbing competition bundle has no committed item preimage"
+                    )
+                block = manifest.get("dubbing")
+                languages = block.get("languages") if isinstance(block, dict) else None
+                rules = block.get("rules") if isinstance(block, dict) else None
+                runtime = block.get("measure_runtime") if isinstance(block, dict) else None
+                derived = dubbing_item_commitment(
+                    competition_id=str(manifest.get("competition_id", "")),
+                    item_index=binding.item_index,
+                    input_sha256=binding.input_sha256,
+                    reference_sha256=binding.reference_sha256,
+                    language=binding.dubbing_language,
+                )
+                commitments = manifest.get("evaluation_item_commitments")
+                if (
+                    derived != binding.item_commitment
+                    or not isinstance(commitments, list)
+                    or binding.item_index >= len(commitments)
+                    or commitments[binding.item_index] != derived
+                    or not isinstance(languages, list)
+                    or binding.item_index >= len(languages)
+                    or languages[binding.item_index] != binding.dubbing_language
+                ):
+                    raise RuntimeError(
+                        "dubbing bundles/language do not match the committed manifest item"
+                    )
+                if not isinstance(runtime, str):
+                    raise RuntimeError("competition manifest has no dubbing measurement runtime")
+                try:
+                    anchored_rules = DubbingRules.model_validate(rules)
+                except ValueError as exc:
+                    raise RuntimeError(f"competition manifest dubbing rules invalid: {exc}") from exc
+                # The rule set and the measurement runtime come from the anchored
+                # manifest only, in the form the scoring client sends them.
+                return {
+                    "language": binding.dubbing_language,
+                    "rules": rules_json(anchored_rules),
+                    "measure_runtime": runtime,
+                }
             threshold = manifest.get("vmaf_threshold")
             if (
                 packet_track != TRACK_UPSCALING

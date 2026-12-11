@@ -69,8 +69,8 @@ Routes (all require auth; JSON in, JSON out):
       phase work can resume.
 
   GET  /competitions/{competition_id}
-      -> 200 {competition_id, track, status, halted, commitment_root, timings,
-              contenders[], podium[]}
+      -> 200 {competition_id, track, status, halted, manifest_digest,
+              evaluation_items[], commitment_root, timings, contenders[], podium[]}
 
   POST /competitions/{competition_id}/review
       {"contender_id", "action", "reviewer", "reason", "detail"?,
@@ -114,6 +114,7 @@ from vidaio.audit import NotConfiguredError
 from vidaio.competition import CompetitionManifest
 from vidaio.competition import repository as repo
 from vidaio.competition.epoch_evidence import CompetitionEvidenceError
+from vidaio.competition.orchestrator import listening_stage
 from vidaio.competition.orchestrator import persistence as pers
 from vidaio.competition.orchestrator.results import ResultNotReady, result_payload
 from vidaio.competition.review import ReviewError
@@ -224,6 +225,25 @@ class ExecutionAmendRequest(ClearHaltRequest):
     cpu: float | None = Field(default=None, gt=0, le=64)
     memory_mb: int | None = Field(default=None, ge=256, le=262144)
     batch_timeout_seconds: int | None = Field(default=None, ge=60, le=21600)
+
+
+class ListenersRequest(BaseModel):
+    """A dubbing listening round's listeners: pseudonyms, fixed when the plan is built."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operator: str = Field(min_length=1, max_length=256)
+    listeners: list[str] = Field(min_length=1, max_length=50)
+
+
+class VotesRequest(BaseModel):
+    """A dubbing listening round's votes file, as the operator's ``listening-votes``
+    command wrote it (its canonical text: any other spelling is refused)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operator: str = Field(min_length=1, max_length=256)
+    votes: str = Field(min_length=1, max_length=8 * 1024 * 1024)
 
 
 class ReviewRequest(BaseModel):
@@ -650,11 +670,29 @@ def create_control_app(
         comp = require_competition(competition_id)
         contenders = repo.list_contenders(orch.conn, competition_id)
         podium = repo.podium(orch.conn, competition_id)
+        # a dubbing competition's listening round (absent from every other body)
+        listening = (
+            listening_stage.round_status(
+                orch.conn, competition_id, repo.get_manifest(orch.conn, competition_id),
+                orch.cfg.work_dir,
+            )
+            if comp.track == "dubbing"
+            else None
+        )
         return {
+            **({} if listening is None else {"listening": listening}),
             "competition_id": comp.competition_id,
             "track": comp.track,
             "status": comp.status.value,
             "halted": pers.is_halted(orch.conn, competition_id),
+            #: What a plan is held against before it is finished after a create whose
+            #: answer was lost: the digest of the manifest this competition stores, and
+            #: the items registered so far, each with the commitment it was bound to.
+            "manifest_digest": repo.get_manifest(orch.conn, competition_id).manifest_digest(),
+            "evaluation_items": [
+                {"item_index": int(row["item_index"]), "item_commitment": row["item_commitment"]}
+                for row in pers.list_items(orch.conn, competition_id)
+            ],
             "commitment_root": comp.commitment_root,
             "anchor_receipt": pers.latest_verified_anchor_receipt(
                 orch.conn, competition_id
@@ -702,6 +740,32 @@ def create_control_app(
                 for c in podium
             ],
         }
+
+    @app.post("/competitions/{competition_id}/listening/listeners", status_code=201)
+    async def listening_listeners(competition_id: str, body: ListenersRequest, request: Request):
+        """Name a listening round's listeners; allowed until its plan is built."""
+        authenticate(request)
+        require_competition(competition_id)
+        named = _operator_action(
+            competition_id,
+            lambda: orch.register_listening_listeners(
+                competition_id, body.listeners, body.operator, orch.now()
+            ),
+        )
+        return {"competition_id": competition_id, "listeners": named}
+
+    @app.post("/competitions/{competition_id}/listening/votes", status_code=201)
+    async def listening_votes(competition_id: str, body: VotesRequest, request: Request):
+        """Register a listening round's one votes file (before its deadline)."""
+        authenticate(request)
+        require_competition(competition_id)
+        registered = _operator_action(
+            competition_id,
+            lambda: orch.register_listening_votes(
+                competition_id, body.votes.encode("utf-8"), body.operator, orch.now()
+            ),
+        )
+        return {"competition_id": competition_id, **registered}
 
     @app.post("/competitions/{competition_id}/review", status_code=201)
     async def review(competition_id: str, body: ReviewRequest, request: Request):

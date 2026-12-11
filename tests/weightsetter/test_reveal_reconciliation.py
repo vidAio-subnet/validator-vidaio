@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -773,3 +773,271 @@ async def test_reveal_wait_log_claim_survives_restart(make_setter, chain, caplog
     records = [record for record in caplog.records if record.name == "weight-setter"]
     assert len(records) == 1
     assert records[0].levelno == logging.INFO
+
+
+# -- the bounded end of a known-reveal hold --------------------------------------------
+#
+# A commit-reveal intent whose commit never reached the chain used to hold every later
+# attempt for ever: no pending commit, an old weight record, verdict UNKNOWN. The hold
+# now ends, but only on a dated proof: the read names the finalized block it was taken
+# at, that block is `reveal_expiry_blocks` past the attempt, and its own timestamp is
+# recent. The two tests above stay as they are: their chains give no such proof.
+
+
+class ProvenGapChain(CommitRevealChain):
+    """Once `record` is set: the commit is gone and the chain shows this old record."""
+
+    def __init__(self, inner) -> None:
+        super().__init__(inner)
+        self.record: SubmittedWeights | None = None
+
+    def submitted_weights(self, hotkey):
+        if self.pending or self.record is None:
+            return super().submitted_weights(hotkey)
+        return self.record
+
+
+def _lost_commit(setter, remote, clock, *, blocks_past=900, proof_age=20.0, **changes):
+    """The commit vanished; `blocks_past` finalized blocks later the record is unmoved."""
+    remote.pending = False
+    fields = dict(
+        weights={77: 65535.0},
+        block=0,  # LastUpdate predates the attempt (attempt_block is 1)
+        finalized_block=1 + blocks_past,
+        finalized_time=clock() - timedelta(seconds=proof_age),
+    )
+    fields.update(changes)
+    remote.record = SubmittedWeights(**fields)
+
+
+def _abandoned(setter, resolution: str) -> float:
+    return setter.metric_abandoned.labels(resolution=resolution)._value.get()
+
+
+async def test_expired_reveal_is_abandoned_and_the_same_tick_submits_again(
+    make_setter, chain, conn, mk_miner, clock, caplog,
+):
+    remote = ProvenGapChain(chain)
+    setter = make_setter(
+        [mk_miner(1)], chain_override=remote, validator_hotkey="validator",
+        publication_enabled=False,
+    )
+    assert not await setter.attempt_once()
+    assert intents.intents(conn)[0]["resolution"] == "commit_reveal_pending"
+    clock.advance(3 * 3600)
+    chain.advance_blocks(900)  # three hours of blocks: the retry is a later attempt
+
+    # One block short of the bound: still held, nothing written.
+    _lost_commit(setter, remote, clock, blocks_past=899)
+    assert not await setter.attempt_once()
+    assert remote.calls == 1
+    assert intents.intents(conn)[0]["state"] == intents.STATE_PENDING
+
+    # At the bound, with a recent proof: abandoned, and THIS attempt writes again.
+    _lost_commit(setter, remote, clock, blocks_past=900)
+    with caplog.at_level(logging.CRITICAL, logger="weight-setter"):
+        assert not await setter.attempt_once()  # the new commit awaits its own reveal
+    lost, retried = intents.intents(conn)
+    assert lost["state"] == intents.STATE_ABANDONED
+    assert lost["resolution"] == "commit_reveal_never_landed"
+    assert lost["commitment_id"] is None  # never published
+    assert retried["state"] == intents.STATE_PENDING
+    assert retried["resolution"] == "commit_reveal_pending"
+    assert (lost["attempt_block"], retried["attempt_block"]) == (1, 901)
+    assert remote.calls == 2
+    assert _abandoned(setter, "commit_reveal_never_landed") == 1
+    assert _abandoned(setter, "chain_denied_after_crash") == 0
+    [critical] = [r for r in caplog.records if "ABANDONING" in r.getMessage()]
+    assert critical.fields["evidence"] == "commit_reveal_never_landed"
+    assert critical.fields["chain_set_block"] == 0
+
+    # The retry is an ordinary commit: its reveal confirms it.
+    remote.record = None
+    remote.reveal()
+    assert await setter.reconcile() == 1
+    assert intents.intents(conn)[1]["resolution"] == "commit_reveal_confirmed"
+    assert setter.metric_successes._value.get() == 1
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"blocks_past": 899},
+        {"proof_age": 151.0},  # older than chain.max_finalized_head_age_seconds
+        {"proof_age": -31.0},  # dated ahead of this host's clock
+        {"proof_age": 7200.0},  # a node two hours behind replaying an old state
+        {"finalized_time": None},
+        {"finalized_time": datetime(2026, 1, 1)},  # no timezone: not a usable date
+        {"finalized_block": None},
+        {"finalized_block": True},
+        {"block": None},  # the record cannot be dated
+        {"weights": {}, "block": None},
+    ],
+    ids=["short", "stale-proof", "future-proof", "lagging-node", "no-time", "naive-time",
+         "no-proof-block", "bool-proof-block", "undated-record", "empty-undated"],
+)
+@pytest.mark.parametrize("restart", [False, True])
+async def test_reveal_hold_never_ends_without_the_whole_dated_proof(
+    make_setter, chain, conn, mk_miner, clock, caplog, changes, restart,
+):
+    remote = ProvenGapChain(chain)
+    options = dict(chain_override=remote, validator_hotkey="validator")
+    setter = make_setter([mk_miner(1)], **options)
+    assert not await setter.attempt_once()
+    clock.advance(100_000)
+    _lost_commit(setter, remote, clock, **changes)
+    if restart:
+        setter = make_setter([mk_miner(1)], **options)
+    with caplog.at_level(logging.INFO, logger="weight-setter"):
+        for _ in range(4):
+            assert await setter.reconcile() == 0
+            assert not await setter.attempt_once()
+            row = intents.intents(conn)[0]
+            assert row["state"] == intents.STATE_PENDING
+            assert row["resolution"] == "commit_reveal_pending"
+            assert row["last_check"] == "unknown"
+    assert len(intents.intents(conn)) == 1 and remote.calls == 1
+    assert "ABANDONING" not in caplog.text
+    assert _abandoned(setter, "commit_reveal_never_landed") == 0
+
+
+async def test_commit_that_landed_is_held_for_its_reveal_and_then_confirmed(
+    make_setter, chain, conn, mk_miner, clock, caplog,
+):
+    # SN85 mainnet, 2026-12-09: LastUpdate moved at COMMIT time and the reveal
+    # confirmed 45 to 55 minutes later. A record dated at or after the attempt means
+    # the commit landed: it is not "never landed", however far the attempt lies
+    # behind, and while the proof is within the bound of that LastUpdate it holds.
+    remote = ProvenGapChain(chain)
+    setter = make_setter(
+        [mk_miner(1)], chain_override=remote, validator_hotkey="validator",
+        publication_enabled=False,
+    )
+    assert not await setter.attempt_once()
+    clock.advance(100_000)
+    # LastUpdate 49_500 (>= attempt block 1); the proof is 501 blocks past it.
+    _lost_commit(setter, remote, clock, blocks_past=50_000, block=49_500)
+    with caplog.at_level(logging.INFO, logger="weight-setter"):
+        for _ in range(3):
+            assert await setter.reconcile() == 0
+            assert intents.intents(conn)[0]["state"] == intents.STATE_PENDING
+    assert "ABANDONING" not in caplog.text
+    remote.record = None
+    remote.reveal()
+    assert await setter.reconcile() == 1
+    assert intents.intents(conn)[0]["resolution"] == "commit_reveal_confirmed"
+
+
+@pytest.mark.parametrize(
+    "changes,ends",
+    [
+        ({}, True),  # 900 blocks past LastUpdate, fresh proof, another vector
+        ({"blocks_past": 50_399}, False),  # one block short of LastUpdate + 900
+        ({"proof_age": 151.0}, False),
+        ({"finalized_time": None}, False),
+        ({"finalized_block": None}, False),
+    ],
+    ids=["bound-reached", "short", "stale-proof", "no-time", "no-proof-block"],
+)
+async def test_commit_that_landed_but_never_became_the_vector_has_a_bounded_end(
+    make_setter, chain, conn, mk_miner, clock, changes, ends,
+):
+    # The commit landed (LastUpdate moved at the attempt) but the reveal never made
+    # our vector the chain's: for example a target uid was recycled in between. With
+    # no commit pending, this used to read "different vector on chain" for ever and
+    # hold every later attempt.
+    remote = ProvenGapChain(chain)
+    setter = make_setter(
+        [mk_miner(1)], chain_override=remote, validator_hotkey="validator",
+        publication_enabled=False,
+    )
+    assert not await setter.attempt_once()
+    clock.advance(100_000)
+    fields = dict(blocks_past=50_400, block=49_501)  # proof block 50_401 = LastUpdate + 900
+    fields.update(changes)
+    _lost_commit(setter, remote, clock, **fields)
+    assert await setter.reconcile() == (1 if ends else 0)
+    row = intents.intents(conn)[0]
+    if ends:
+        assert row["state"] == intents.STATE_ABANDONED
+        assert row["resolution"] == "commit_reveal_never_applied"
+        assert _abandoned(setter, "commit_reveal_never_applied") == 1
+    else:
+        assert row["state"] == intents.STATE_PENDING and row["last_check"] == "unknown"
+    # A commit still pending holds whatever the distance.
+    remote.pending = True
+    assert await setter.reconcile() == 0
+
+
+async def test_pending_commit_holds_at_any_distance(make_setter, chain, conn, mk_miner, clock):
+    remote = ProvenGapChain(chain)
+    setter = make_setter([mk_miner(1)], chain_override=remote, validator_hotkey="validator")
+    assert not await setter.attempt_once()
+    clock.advance(100_000)
+    _lost_commit(setter, remote, clock, blocks_past=50_000)
+    remote.pending = True  # the commit is still in the chain's pending set
+    for _ in range(3):
+        assert await setter.reconcile() == 0
+        assert not await setter.attempt_once()
+    assert intents.intents(conn)[0]["state"] == intents.STATE_PENDING
+    assert remote.calls == 1
+
+
+async def test_expiry_still_waits_for_the_settle_window_and_ends_between_attempts(
+    make_setter, chain, conn, mk_miner, clock,
+):
+    remote = ProvenGapChain(chain)
+    setter = make_setter(
+        [mk_miner(1)], chain_override=remote, validator_hotkey="validator",
+        abandon_denied_intent_after_seconds=7200.0, publication_enabled=False,
+    )
+    assert not await setter.attempt_once()
+    clock.advance(7199)
+    _lost_commit(setter, remote, clock)
+    # Positively denied, but younger than the settle window: re-checked, not buried.
+    assert await setter.reconcile(publish_accepted=False, pending_reveals_only=True) == 0
+    row = intents.intents(conn)[0]
+    assert row["state"] == intents.STATE_PENDING and row["last_check"] == "denied"
+    clock.advance(1)
+    _lost_commit(setter, remote, clock)
+    # The between-attempt poll settles it; the next scheduled attempt is free to write.
+    assert await setter.reconcile(publish_accepted=False, pending_reveals_only=True) == 1
+    assert intents.intents(conn)[0]["resolution"] == "commit_reveal_never_landed"
+    assert intents.pending_reveals(conn) == []
+
+
+async def test_proof_age_limit_is_the_chain_adapters_finalized_head_limit(
+    make_setter, raw_config, chain, conn, mk_miner, clock,
+):
+    raw_config["chain"] = {
+        "max_best_head_age_seconds": 120.0, "max_finalized_head_age_seconds": 600.0,
+    }
+    remote = ProvenGapChain(chain)
+    setter = make_setter(
+        [mk_miner(1)], chain_override=remote, validator_hotkey="validator",
+        publication_enabled=False,
+    )
+    assert not await setter.attempt_once()
+    clock.advance(100_000)
+    _lost_commit(setter, remote, clock, proof_age=601.0)
+    assert await setter.reconcile() == 0
+    _lost_commit(setter, remote, clock, proof_age=599.0)
+    assert await setter.reconcile() == 1
+    assert intents.intents(conn)[0]["resolution"] == "commit_reveal_never_landed"
+
+
+async def test_custom_expiry_bound_and_its_floor(make_setter, chain, conn, mk_miner, clock):
+    assert WeightSetterConfig().reveal_expiry_blocks == 900
+    with pytest.raises(ValueError):
+        WeightSetterConfig(reveal_expiry_blocks=299)
+    remote = ProvenGapChain(chain)
+    setter = make_setter(
+        [mk_miner(1)], chain_override=remote, validator_hotkey="validator",
+        reveal_expiry_blocks=300, publication_enabled=False,
+    )
+    assert not await setter.attempt_once()
+    clock.advance(100_000)
+    _lost_commit(setter, remote, clock, blocks_past=299)
+    assert await setter.reconcile() == 0
+    _lost_commit(setter, remote, clock, blocks_past=300)
+    assert await setter.reconcile() == 1

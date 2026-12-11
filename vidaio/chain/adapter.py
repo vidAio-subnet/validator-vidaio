@@ -27,6 +27,7 @@ every confirmation UNKNOWN, never CONFIRMED and never DENIED.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import ClassVar, Protocol, runtime_checkable
@@ -228,6 +229,20 @@ class SetWeightsResult:
     pending_reveal: bool = False
 
 
+_TEMPO_WORD = re.compile(r"(?<![a-z])tempo(?![a-z])")
+
+
+def is_tempo_gate_message(message: str) -> bool:
+    """Whether a failed `SetWeightsResult.message` reports the tempo (rate-limit) gate.
+
+    Adapters mark that answer with the word "tempo" ("tempo gate: ..."), and the
+    weight-setter reschedules on it instead of counting a failure. The word is
+    matched as a word: "temporarily" (as in the pool's "temporarily banned") and
+    "temporary" are other answers and must not be read as the gate.
+    """
+    return _TEMPO_WORD.search(message.lower()) is not None
+
+
 @dataclass(frozen=True)
 class SubmittedWeights:
     """What the chain CURRENTLY records as one hotkey's weight vector.
@@ -249,10 +264,19 @@ class SubmittedWeights:
     `block` is the block at which that vector was recorded, or None when the
     adapter cannot report it cheaply. It is what disambiguates two attempts that
     carry an identical vector, so report it when you can.
+
+    `finalized_block` and `finalized_time` say WHERE the read was taken: the
+    finalized block whose state it is, and that block's own timestamp. They are
+    optional proof, set only by an adapter that reads everything at one finalized
+    hash. A read that carries both can show that a long time has passed on chain
+    since an attempt, and that the view showing it is itself recent; without them
+    the weight-setter never concludes that a commit-reveal write was lost.
     """
 
     weights: dict[int, float]
     block: int | None = None
+    finalized_block: int | None = None
+    finalized_time: datetime | None = None
 
 
 @runtime_checkable

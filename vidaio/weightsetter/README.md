@@ -241,6 +241,31 @@ cannot accept a second write inside the same window; a tempo rejection after
 an ambiguous write is reconciled as a success ONLY when the chain shows us
 our vector.
 
+Three outcomes are settled without ever becoming a pending intent, because in
+each the write was certainly not made or not taken:
+
+- **A stale chain view.** Before composing, the service asks the adapter how
+  old the node's own heads are (`require_fresh_chain_view`, when the adapter has
+  it). A stale or undated view SKIPS the attempt (`chain_view_stale` /
+  `chain_view_unavailable`) and makes every confirmation UNKNOWN. If the view
+  goes stale later, the adapter's signer refuses and `set_weights` answers
+  `stale_chain_view: ...`: nothing was signed, so the intent is abandoned at
+  once with that resolution. Both retry after `stale_snapshot_retry_seconds`.
+  A refusal is never recorded as an ambiguous attempt: a pending row for a write
+  that was never made is what later reads as an unrevealed commitment and holds
+  every attempt.
+- **A pool rejection that depends on the answering node** (`pool_rejection:`
+  messages: stale nonce, bad proof, ancient era, too-low priority). Settled as
+  `chain_rejected` like any definite rejection, and retried after the same
+  short delay on the socket the adapter has replaced.
+- **A commit-reveal write that never landed.** A known CR intent holds while its
+  commit pends or its record cannot be dated. It is DENIED, as
+  `commit_reveal_never_landed`, only when the finalized read shows a record
+  dated before the attempt, names the finalized block it was taken at, that
+  block is `reveal_expiry_blocks` past the attempt, and its timestamp is within
+  `chain.max_finalized_head_age_seconds` of the clock. The age-bounded CRITICAL
+  path then abandons it and the same attempt submits again.
+
 ### Vector matching on the chain's u16 grid (`intents.py`)
 
 The chain MAX-normalizes submitted vectors onto u16 (largest weight →
@@ -395,7 +420,8 @@ Section: `weightsetter` (schema `config.py::WeightSetterConfig`,
 | Key | Default | Meaning |
 |---|---|---|
 | `attempt_interval_seconds` | `4320` (72 min) | Attempt cadence (spec §01, against a ~20 min tempo gate — most attempts tempo-gate, which is metered as reschedule, not failure) |
-| `stale_snapshot_retry_seconds` | `300` | Retry delay after a HOLD caused by an unavailable or lagging shared snapshot (authority pointer behind the chain's latest finalized epoch). A HOLD writes nothing; without the short retry the 72-min cadence phase-locks one minute after every epoch close, ahead of the finalizer, and misses every epoch |
+| `stale_snapshot_retry_seconds` | `300` | Retry delay after a HOLD caused by an unavailable or lagging shared snapshot (authority pointer behind the chain's latest finalized epoch). A HOLD writes nothing; without the short retry the 72-min cadence phase-locks one minute after every epoch close, ahead of the finalizer, and misses every epoch. The same delay follows a stale chain view, a write the signer refused, and a pool rejection that depends on the answering node |
+| `reveal_expiry_blocks` | `900` | Finalized blocks past its attempt after which a commit-reveal intent with no trace on chain (no pending commit, a weight record dated before the attempt) is abandoned as `commit_reveal_never_landed` and retried. 900 = 128 (mortal era) + 20 (finality) + two 360-block tempos of slack, in case `LastUpdate` only moves at reveal; minimum 300. The proof must carry its finalized block and a recent block timestamp, or the intent is held as before |
 | `chain_timeout_seconds` | `180` | Timeout around `anchor_commitment` (does NOT bound `set_weights` — the real adapter's inclusion wait must not be caller-cancelled) |
 | `chain_retry_attempts` | `3` | Bounded retry envelope for chain writes |
 | `chain_retry_base_delay_seconds` | `1.0` | Retry backoff base (exponential) |

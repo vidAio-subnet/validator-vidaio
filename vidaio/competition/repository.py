@@ -23,6 +23,7 @@ from vidaio.core.db import apply_migrations
 from vidaio.competition.manifest import ArchivedBaseline, CompetitionManifest
 from vidaio.competition.item_commitment import (
     compression_item_commitment,
+    dubbing_item_commitment,
     evaluation_item_commitment,
     interpolation_item_commitment,
     removal_item_commitment,
@@ -38,6 +39,39 @@ _SEALED_PAIR_COMMITMENTS = {
     "removal": removal_item_commitment,
     "interpolation": interpolation_item_commitment,
 }
+#: Every track whose hidden item is a sealed (reference, input) pair: the two above
+#: and dubbing, whose pair is the item's two bundles and whose commitment also binds
+#: the item's language from the manifest (:func:`_sealed_pair_commitment`).
+_SEALED_PAIR_TRACKS = frozenset(_SEALED_PAIR_COMMITMENTS) | {"dubbing"}
+
+
+def _sealed_pair_commitment(
+    manifest: CompetitionManifest,
+    *,
+    competition_id: str,
+    item_index: int,
+    input_sha256: str,
+    reference_sha256: str,
+) -> str:
+    """The item commitment of a sealed-pair track, derived from the anchored manifest
+    and the pair's digests alone."""
+    if manifest.track == "dubbing":
+        languages = () if manifest.dubbing is None else manifest.dubbing.languages
+        if item_index >= len(languages):
+            raise ValueError(f"item_index {item_index} has no language in the manifest")
+        return dubbing_item_commitment(
+            competition_id=competition_id,
+            item_index=item_index,
+            input_sha256=input_sha256,
+            reference_sha256=reference_sha256,
+            language=languages[item_index],
+        )
+    return _SEALED_PAIR_COMMITMENTS[manifest.track](
+        competition_id=competition_id,
+        item_index=item_index,
+        input_sha256=input_sha256,
+        reference_sha256=reference_sha256,
+    )
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -730,7 +764,7 @@ def add_evaluation_item(
                 raise ValueError(
                     "caller-supplied item_commitment disagrees with the canonical preimage"
                 )
-    elif manifest.track in _SEALED_PAIR_COMMITMENTS:
+    elif manifest.track in _SEALED_PAIR_TRACKS:
         track = manifest.track
         if reference_sha256 is None or reference_bytes is None:
             raise ValueError(
@@ -751,7 +785,8 @@ def add_evaluation_item(
             raise ValueError(
                 f"item_index {item_index} has no precommitted manifest entry"
             )
-        derived_commitment = _SEALED_PAIR_COMMITMENTS[track](
+        derived_commitment = _sealed_pair_commitment(
+            manifest,
             competition_id=competition_id,
             item_index=item_index,
             input_sha256=input_sha256,
@@ -976,7 +1011,7 @@ def validate_evaluation_item_bindings(
                 )
         return rows
 
-    if manifest.track in _SEALED_PAIR_COMMITMENTS:
+    if manifest.track in _SEALED_PAIR_TRACKS:
         track = manifest.track
         commitments = manifest.evaluation_item_commitments or []
         if len(rows) != len(commitments):
@@ -1014,7 +1049,8 @@ def validate_evaluation_item_bindings(
                     f"{track} item {item_index} has an invalid artifact size"
                 )
             try:
-                derived = _SEALED_PAIR_COMMITMENTS[track](
+                derived = _sealed_pair_commitment(
+                    manifest,
                     competition_id=competition_id,
                     item_index=item_index,
                     input_sha256=input_sha256,

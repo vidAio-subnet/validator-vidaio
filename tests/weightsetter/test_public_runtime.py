@@ -157,3 +157,91 @@ def test_runner_wires_shared_provider_and_publication_inputs(public_config, monk
     assert captured["chain"] is chain
     assert captured["service"] == "service"
     captured["conn"].close()
+
+
+# -- a keyed chain endpoint ---------------------------------------------------------------
+
+
+def _keyed(public_config):
+    public_config["chain"]["endpoint_auth"] = {
+        "wss://archive.example:443": {"secret_env": "CHAIN_RPC_KEY"}
+    }
+    return public_config
+
+
+def test_public_config_accepts_a_keyed_endpoint_and_needs_no_auth_by_default(
+    public_config, monkeypatch,
+):
+    public_runtime.validate_configuration(public_config)  # no endpoint_auth at all
+    monkeypatch.setenv("CHAIN_RPC_KEY", "k3y-7f2c9d41b6a84e0f9c1d")
+    public_runtime.validate_configuration(_keyed(public_config))
+
+
+@pytest.mark.parametrize("secret", [None, "", "two words here", "tiny"])
+def test_public_config_fails_closed_on_an_unusable_handshake_secret(
+    public_config, monkeypatch, secret,
+):
+    if secret is None:
+        monkeypatch.delenv("CHAIN_RPC_KEY", raising=False)
+    else:
+        monkeypatch.setenv("CHAIN_RPC_KEY", secret)
+    with pytest.raises(ValueError, match=r"entry 1 \(secret_env\)") as refused:
+        public_runtime.validate_configuration(_keyed(public_config))
+    # The entry and the field are named; what the field holds is not repeated.
+    assert "CHAIN_RPC_KEY" not in str(refused.value)
+    assert not secret or secret not in str(refused.value)
+
+
+def test_live_preflight_reports_head_age_and_header_booleans(public_config, live_dependencies):
+    from vidaio.chain import ChainView
+
+    chain, _, _ = live_dependencies
+    chain.require_fresh_chain_view = lambda: ChainView(
+        "0x" + "a" * 64, 10_001, 994.0, "0x" + "f" * 64, 10_000, 958.0, 1000.0
+    )
+    chain.endpoint_auth_status = lambda: {"header_configured": True, "header_sent": True}
+    result = public_runtime.live_preflight(public_config)
+    assert result["chain_endpoint"] == {
+        "best_block": 10_001, "best_head_age_seconds": 6.0, "finalized_block": 10_000,
+        "finalized_head_age_seconds": 42.0, "header_configured": True, "header_sent": True,
+    }
+    assert result["fallback_endpoint_probes"] == []
+
+
+@pytest.mark.parametrize("fault", ["stale", "unsent"])
+def test_live_preflight_holds_on_a_stale_head_or_an_unsent_credential(
+    public_config, live_dependencies, fault,
+):
+    from vidaio.chain import ChainViewStale
+
+    chain, _, events = live_dependencies
+    if fault == "stale":
+        def stale():
+            raise ChainViewStale("best_head_stale", "best head 9000 is 7200.0s old (limit 60s)")
+        chain.require_fresh_chain_view = stale
+    else:
+        chain.endpoint_auth_status = lambda: {"header_configured": True, "header_sent": False}
+    with pytest.raises(RuntimeError, match="7200.0s old|none was sent"):
+        public_runtime.live_preflight(public_config)
+    assert not any(isinstance(event, tuple) and event[0] == "public-probe" for event in events)
+    assert events[-1] == "closed"
+
+
+def test_live_preflight_probes_each_fallback_with_a_wallet_free_reader(
+    public_config, live_dependencies, monkeypatch,
+):
+    opened = []
+
+    def reader(raw):
+        opened.append(raw["chain"]["endpoint"])
+        return SimpleNamespace(finalized_block=lambda: 10000, neurons_at=lambda block: ["n"],
+                               close=lambda: opened.append("closed"))
+
+    monkeypatch.setattr(public_runtime, "make_read_only_chain_adapter", reader)
+    public_config["chain"]["fallback_endpoints"] = ["wss://archive-b.example:443"]
+    result = public_runtime.live_preflight(public_config)
+    assert opened == ["wss://archive-b.example:443", "closed"]
+    assert result["fallback_endpoint_probes"] == [
+        {"endpoint": "wss://archive-b.example:443", "archive_probe_block": 2800,
+         "archive_neurons": 1},
+    ]

@@ -54,6 +54,7 @@ from vidaio.competition.anchor_evidence import (
     CompetitionAnchorUnavailable,
     verify_competition_anchor_on_chain,
 )
+from vidaio.competition.economic_result import ListeningEvidence
 from vidaio.competition.manifest import CompetitionManifest
 from vidaio.core import section
 from vidaio.epoch.log import AuditManifest, EpochLog, EpochLogInvalid, MinerCensusEntry
@@ -228,6 +229,7 @@ class ScoringAuthority(BaseService):
         competition_result: CompetitionResult | None = None,
         prior_reward_window_state: RewardWindowState | None = None,
         competition_packet_scores: Mapping[str, float] | None = None,
+        competition_listening: ListeningEvidence | None = None,
     ) -> FinalizedEpoch:
         """Close an epoch: write the `_FINALIZED` log, index the pointer, anchor it.
 
@@ -294,7 +296,9 @@ class ScoringAuthority(BaseService):
         resolved_prior_reward_state = anchored_prior_reward_state
         if audit_manifest.competition_input is not None:
             self._verify_competition_anchor(
-                audit_manifest, epoch_close_block=close_block
+                audit_manifest,
+                epoch_close_block=close_block,
+                listening=competition_listening,
             )
         # Empty-epoch emission identity is mutable chain state (the subnet owner
         # hotkey may move and uids may be recycled). A production adapter must
@@ -318,6 +322,7 @@ class ScoringAuthority(BaseService):
             competition_result=competition_result,
             prior_reward_window_state=resolved_prior_reward_state,
             competition_packet_scores=competition_packet_scores,
+            competition_listening=competition_listening,
         )
         self._index.record_finalized(finalized, finalized_at=when.isoformat())
         await anchor_epoch(
@@ -336,9 +341,14 @@ class ScoringAuthority(BaseService):
         return finalized
 
     def _verify_competition_anchor(
-        self, manifest: AuditManifest, *, epoch_close_block: int
+        self,
+        manifest: AuditManifest,
+        *,
+        epoch_close_block: int,
+        listening: ListeningEvidence | None = None,
     ) -> None:
-        """Refuse an earning input not independently proven from archive state."""
+        """Refuse an earning input not independently proven from archive state, and a
+        drawn listening plan whose block is not the chain's draw block."""
 
         competition_input = manifest.competition_input
         assert competition_input is not None
@@ -368,6 +378,13 @@ class ScoringAuthority(BaseService):
                 competition_start_time=competition_manifest.start_time,
                 epoch_close_block=epoch_close_block,
             )
+            if listening is not None and listening.plan is not None:
+                from vidaio.competition.listening import load_plan
+                from vidaio.competition.listening_evidence import verify_draw_on_chain
+
+                verify_draw_on_chain(
+                    self._chain, load_plan(listening.plan), competition_manifest
+                )
         except (
             CompetitionAnchorMismatch,
             CompetitionAnchorUnavailable,

@@ -47,6 +47,20 @@ class OrchestratorConfig(BaseModel):
     #: One /score call to the scoring worker. Above the worker's own request_timeout
     #: (1800 s) plus its slot wait, so the worker's typed 504 arrives before this fires.
     scoring_timeout_seconds: float = Field(default=1900.0, gt=0)
+    #: One /score call for a DUBBING item, which follows the item's size instead: this
+    #: fixed part plus this many seconds per line of the script and per second of clip.
+    #: The worker gives such a request 1500 s + 480 s per line + 20 s per second of clip
+    #: by default (scoring_worker.dubbing, vidaio/scoring_worker/config.py); these have to
+    #: be at or above the worker's, so that its typed 504 arrives before this fires. No
+    #: other track reads them.
+    #: A dubbing competition's listening round: the ffmpeg the orchestrator renders the
+    #: finalists' mixes with (the scoring worker's pinned build) and how long one decode
+    #: may take. No other track reads them.
+    listening_ffmpeg_path: str = "ffmpeg"
+    listening_decode_timeout_seconds: float = Field(default=120.0, gt=0)
+    dubbing_scoring_timeout_base_seconds: float = Field(default=1600.0, gt=0)
+    dubbing_scoring_timeout_per_line: float = Field(default=480.0, ge=0)
+    dubbing_scoring_timeout_per_clip_second: float = Field(default=20.0, ge=0)
 
     # ---- retry budgets (attempts, incl. the first) -----------------------------
     build_retry_attempts: int = Field(default=2, ge=1)

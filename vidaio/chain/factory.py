@@ -20,11 +20,23 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from vidaio.audit import NotConfiguredError
 from vidaio.chain.adapter import ChainAdapter
 from vidaio.chain.client import EmbeddedReportingChain, HttpChainAdapter
+from vidaio.chain.endpoint_auth import (
+    EndpointAuthConfig,
+    EndpointAuthError,
+    endpoint_origin,
+)
 from vidaio.core import section
 
 if TYPE_CHECKING:
@@ -116,7 +128,8 @@ def assert_bittensor_read_only_adapter_contract(adapter: object) -> None:
 class ChainConfig(BaseModel):
     """Schema for the `chain:` section of config."""
 
-    model_config = ConfigDict(extra="forbid")
+    # hide_input_in_errors: a validation error names the field, never its value.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     #: "report" (chainless report/sim path — the DEFAULT in test/dev overlays and
     #: the model default here) or "bittensor" (the REAL chain — what
@@ -173,6 +186,68 @@ class ChainConfig(BaseModel):
     #: Ordered secondary archive-capable endpoints. Empty at initial launch;
     #: operators can add a second endpoint through YAML/env without changing code.
     fallback_endpoints: list[str] = Field(default_factory=list)
+    #: Handshake credentials, keyed by the exact URL of `endpoint` or of one of
+    #: `fallback_endpoints`. Each entry names a request header and WHERE the
+    #: secret lives (`secret_env` or `secret_file`); the secret itself is never
+    #: configuration and never part of a URL. An endpoint with no entry gets no
+    #: header, so each fallback carries its own secret or none. Empty by default:
+    #: a public endpoint needs nothing here (vidaio/chain/endpoint_auth.py).
+    endpoint_auth: dict[str, EndpointAuthConfig] = Field(default_factory=dict)
+
+    @field_validator("endpoint_auth", mode="before")
+    @classmethod
+    def _endpoint_auth_without_echo(cls, value: Any) -> Any:
+        """Validate the entries here so no error can repeat what was typed.
+
+        Pydantic's own error for a nested entry names the mapping KEY and can
+        print the input. A key pasted in the wrong place (as a field, as the whole
+        entry, as the mapping key) would be printed with it. The errors raised
+        here name the entry by position and the fault by field name only.
+        """
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("chain.endpoint_auth must be a mapping of endpoint URL to entry")
+        entries: dict[str, EndpointAuthConfig] = {}
+        for position, (url, entry) in enumerate(value.items(), start=1):
+            try:
+                if not isinstance(url, str):
+                    raise EndpointAuthError("not a string")
+                endpoint_origin(url)
+            except EndpointAuthError:
+                raise ValueError(
+                    f"chain.endpoint_auth entry {position}: the key must be the "
+                    "endpoint's wss:// URL"
+                ) from None
+            if isinstance(entry, EndpointAuthConfig):
+                entries[url] = entry
+                continue
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    f"chain.endpoint_auth entry {position} must be a mapping with "
+                    "header and secret_env or secret_file; a bare value is not accepted"
+                )
+            unknown = sorted(set(entry) - set(EndpointAuthConfig.model_fields))
+            if unknown:
+                raise ValueError(
+                    f"chain.endpoint_auth entry {position} has {len(unknown)} unknown "
+                    "field(s); allowed: header, scheme, secret_env, secret_file"
+                )
+            try:
+                entries[url] = EndpointAuthConfig.model_validate(entry)
+            except ValidationError as exc:
+                faults = "; ".join(
+                    str(error.get("msg", "invalid")).removeprefix("Value error, ")
+                    for error in exc.errors(include_input=False, include_url=False)
+                )
+                raise ValueError(
+                    f"chain.endpoint_auth entry {position}: {faults}"
+                ) from None
+        return entries
+    #: Host names (exact, or `*.example.org`) whose endpoints MUST have an
+    #: `endpoint_auth` entry. Preflight refuses a configuration that would dial
+    #: such a host without a credential. Empty by default.
+    auth_required_hosts: list[str] = Field(default_factory=list)
     #: On-disk btcli wallet (name+hotkey; path optional). Takes precedence over
     #: the seed env when both are present.
     wallet_name: str = ""
@@ -197,6 +272,23 @@ class ChainConfig(BaseModel):
     metagraph_ttl_seconds: float = Field(default=120.0, gt=0)
     #: Reconnect the socket only after this many CONSECUTIVE raised failures.
     reconnect_after_consecutive_failures: int = Field(default=3, ge=1)
+    #: Nothing is signed (weights, commitments, epoch anchors) from a chain view
+    #: older than this: the local clock minus the block's own timestamp, at the
+    #: best head and at the finalized head. A stale view HOLDs and is retried; it
+    #: is never recorded as a submission. The defaults suit a healthy node (12 s
+    #: blocks, finality a few blocks behind). The finalized limit may not be below
+    #: the best-head limit.
+    max_best_head_age_seconds: float = Field(default=60.0, ge=24.0, le=240.0)
+    max_finalized_head_age_seconds: float = Field(default=150.0, ge=24.0)
+
+    @model_validator(mode="after")
+    def _finalized_limit_not_below_best(self) -> "ChainConfig":
+        if self.max_finalized_head_age_seconds < self.max_best_head_age_seconds:
+            raise ValueError(
+                "chain.max_finalized_head_age_seconds must not be below "
+                "chain.max_best_head_age_seconds"
+            )
+        return self
 
 
 def _bittensor_adapter_config(
@@ -218,6 +310,9 @@ def _bittensor_adapter_config(
         netuid=config.netuid,
         endpoint=config.endpoint,
         fallback_endpoints=tuple(config.fallback_endpoints),
+        # Readers authenticate too: the credential belongs to the endpoint, not to
+        # a wallet.
+        endpoint_auth=dict(config.endpoint_auth),
         wallet_name="" if read_only else config.wallet_name,
         wallet_hotkey="" if read_only else config.wallet_hotkey,
         wallet_path="" if read_only else config.wallet_path,
@@ -231,6 +326,8 @@ def _bittensor_adapter_config(
         reconnect_after_consecutive_failures=(
             config.reconnect_after_consecutive_failures
         ),
+        max_best_head_age_seconds=config.max_best_head_age_seconds,
+        max_finalized_head_age_seconds=config.max_finalized_head_age_seconds,
         read_only=read_only,
     )
 
@@ -265,6 +362,105 @@ def make_chain_adapter(raw_config: dict[str, Any]) -> ChainAdapter:
         anchor_hotkey=config.anchor_hotkey or None,
         auth_token=config.auth_token or None,
     )
+
+
+def endpoint_health_report(chain: Any) -> dict[str, Any]:
+    """Head ages and handshake-header booleans of an open adapter, for preflight.
+
+    Raises when the adapter can date its heads and they are stale
+    (`ChainViewStale`, with the numbers), or when the endpoint it reached has a
+    handshake credential configured and none was sent. An adapter that offers
+    neither check contributes nothing: report mode and small test doubles.
+    """
+    report: dict[str, Any] = {}
+    require_fresh = getattr(chain, "require_fresh_chain_view", None)
+    if callable(require_fresh):
+        report.update(require_fresh().as_fields())
+    status_reader = getattr(chain, "endpoint_auth_status", None)
+    if callable(status_reader):
+        status = status_reader()
+        configured = bool(status.get("header_configured"))
+        sent = bool(status.get("header_sent"))
+        report["header_configured"] = configured
+        report["header_sent"] = sent
+        if configured and not sent:
+            raise RuntimeError(
+                "the chain endpoint has a handshake credential configured, but "
+                "none was sent on this connection"
+            )
+    return report
+
+
+def probe_fallback_endpoints(
+    raw_config: dict[str, Any],
+    *,
+    lookback_blocks: int,
+    make_adapter: Any = None,
+) -> list[dict[str, Any]]:
+    """Open every fallback endpoint by itself and prove it could carry the role.
+
+    A fallback is only dialed when the primary fails, which is the worst moment to
+    learn that it is behind, pruned or unauthenticated. Each one is connected
+    alone (wallet-free), must show a current head, must have been sent its
+    credential when one is configured, and must serve a metagraph
+    `lookback_blocks` behind its finalized head. Any failure raises, naming the
+    endpoint. The primary is probed the same way by the caller's own adapter.
+    """
+    config = section(raw_config, "chain", ChainConfig)
+    if config.mode != "bittensor":
+        return []
+    make = make_read_only_chain_adapter if make_adapter is None else make_adapter
+    raw_chain = dict(raw_config.get("chain") or {})
+    raw_auth = dict(raw_chain.get("endpoint_auth") or {})
+    reports: list[dict[str, Any]] = []
+    for index, url in enumerate(config.fallback_endpoints):
+        alone = {
+            **raw_config,
+            "chain": {
+                **raw_chain,
+                "endpoint": url,
+                "fallback_endpoints": [],
+                "endpoint_auth": {
+                    key: value
+                    for key, value in raw_auth.items()
+                    if str(key).strip() == url.strip()
+                },
+            },
+        }
+        chain = None
+        try:
+            chain = make(alone)
+            report = endpoint_health_report(chain)
+            finalized = int(chain.finalized_block())
+            if finalized <= lookback_blocks:
+                raise RuntimeError(
+                    f"finalized head {finalized} is younger than the required "
+                    f"lookback of {lookback_blocks} blocks"
+                )
+            probe_block = finalized - lookback_blocks
+            neurons = list(chain.neurons_at(probe_block))
+            if not neurons:
+                raise RuntimeError(
+                    f"archive metagraph at block {probe_block} is empty/unavailable"
+                )
+            reports.append(
+                {
+                    "endpoint": url,
+                    "archive_probe_block": probe_block,
+                    "archive_neurons": len(neurons),
+                    **report,
+                }
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"chain.fallback_endpoints[{index}] ({url}) failed its preflight "
+                f"probe: {type(exc).__name__}: {exc}"
+            ) from exc
+        finally:
+            close = getattr(chain, "close", None)
+            if callable(close):
+                close()
+    return reports
 
 
 def make_read_only_chain_adapter(raw_config: dict[str, Any]) -> ChainAdapter:

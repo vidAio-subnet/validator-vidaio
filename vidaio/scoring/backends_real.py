@@ -466,8 +466,13 @@ def _run(
     timeout_cls: type[MediaToolTimeout] = MediaToolTimeout,
     output_limit: tuple[str, int] | None = None,
     oversize_cls: type[MediaOutputTooLarge] = MediaOutputTooLarge,
+    decode_errors: str = "strict",
 ) -> subprocess.CompletedProcess[str]:
     """Run one argv (no shell) with an explicit timeout; typed errors on failure.
+
+    ``decode_errors`` is how the program's output is decoded as text (``"strict"``
+    unless a caller says otherwise; the dubbing decoder, which runs on files an entry
+    chose, says ``"replace"``, so no byte it makes ffmpeg print can stop the request).
 
     The child is its own session leader (``start_new_session=True``), so both the
     timeout path and :meth:`MediaProcessScope.cancel` kill the whole process group
@@ -489,6 +494,7 @@ def _run(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors=decode_errors,
             start_new_session=True,
         )
     except FileNotFoundError as exc:

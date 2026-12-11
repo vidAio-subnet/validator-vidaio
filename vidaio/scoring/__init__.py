@@ -45,6 +45,7 @@ from vidaio.scoring.compression import (
 )
 from vidaio.scoring.config import (
     TRACK_COMPRESSION,
+    TRACK_DUBBING,
     TRACK_INTERPOLATION,
     TRACK_REMOVAL,
     TRACK_UPSCALING,
@@ -112,6 +113,7 @@ from vidaio.scoring.interpolation_formula import (
     InterpolationBreakdown,
     score_interpolation,
 )
+from vidaio.scoring.dubbing_formula import DubbingBreakdown, DubbingRules, score_dubbing
 from vidaio.scoring.removal_formula import (
     RegionMetrics,
     RemovalBreakdown,
@@ -153,6 +155,7 @@ __all__ = [
     "CompressionWeights",
     "AggregateWeights",
     "TRACK_COMPRESSION",
+    "TRACK_DUBBING",
     "TRACK_INTERPOLATION",
     "TRACK_REMOVAL",
     "TRACK_UPSCALING",
@@ -209,6 +212,8 @@ __all__ = [
     "compression_rate",
     "compression_score_from_rate",
     "score_compression",
+    "DubbingBreakdown",
+    "DubbingRules",
     "InsertedFrameMetrics",
     "InterpolationBreakdown",
     "RegionMetrics",
@@ -220,6 +225,7 @@ __all__ = [
     "quality_from_pieapp",
     "length_score",
     "final_from_pre",
+    "score_dubbing",
     "score_interpolation",
     "score_removal",
     "score_upscaling",

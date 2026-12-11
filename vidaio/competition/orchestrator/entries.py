@@ -90,8 +90,9 @@ TRIAL_FAILED = "failed"
 TRIAL_UNAVAILABLE = "unavailable"
 
 #: Tracks whose rules require ``LICENSE`` and ``LICENSES.md`` at the root
-#: (docs/MINING.md: frame interpolation and both upscaling scorers).
-_LICENSED_TRACKS = frozenset({"interpolation", "upscaling"})
+#: (docs/MINING.md: frame interpolation and both upscaling scorers; dubbing, whose
+#: entries run speech and voice models: docs/DUBBING_TRACK.md).
+_LICENSED_TRACKS = frozenset({"dubbing", "interpolation", "upscaling"})
 
 
 def licenses_required(manifest: CompetitionManifest) -> bool:

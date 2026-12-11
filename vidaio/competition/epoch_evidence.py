@@ -39,9 +39,16 @@ from vidaio.competition.item_commitment import (
 )
 from vidaio.competition.economic_result import (
     CompetitionDedupCandidate,
+    ListeningEvidence,
     competition_dedup_losers,
     derive_competition_result,
     repo_account_key,
+)
+from vidaio.competition.listening_round import (
+    EVENT_LISTENING_PLAN_BUILT,
+    EVENT_LISTENING_VOTES_REGISTERED,
+    listening_block,
+    listening_event,
 )
 from vidaio.competition.orchestrator.persistence import (
     EVENT_COMMITMENT_ANCHORED,
@@ -55,6 +62,7 @@ from vidaio.epoch.log import (
     CompetitionAuditItem,
     CompetitionAuditSubject,
     CompetitionInput,
+    CompetitionListeningInput,
     MinerCensusEntry,
 )
 from vidaio.scoring.result import ItemScore
@@ -82,6 +90,11 @@ class CompetitionEpochEvidence:
     scored_items: tuple[ScoredItem, ...]
     packet_scores: Mapping[str, float]
     result: CompetitionResult
+    #: the published plan and votes of a competition with a listening round
+    listening: ListeningEvidence | None = None
+    #: the anchored manifest the input was built from (the evidence guard holds the
+    #: input's listening round to it)
+    manifest: Any = None
 
 
 _SUBMISSION_ARCHIVED_EVENT = "contender_submission_archived"
@@ -493,8 +506,12 @@ def _require_bundle(
     expected_hotkey: str | None,
     manifest_digest: str,
     track: str,
+    dubbing_languages: tuple[str, ...] = (),
 ) -> AuditBundle:
-    """Require a canonical, identity-bound and presently resolvable audit bundle."""
+    """Require a canonical, identity-bound and presently resolvable audit bundle.
+
+    ``dubbing_languages`` is the anchored manifest's per-item language list (dubbing
+    only): the bundle must bind the item's own entry of it."""
     try:
         raw = store.get_digest_limited(
             ArtifactKind.AUDIT_BUNDLE,
@@ -588,6 +605,37 @@ def _require_bundle(
             raise CompetitionEvidenceError(
                 f"competition subject {subject_id!r} audit bundle {digest} has "
                 "no valid manifest-bound interpolation item preimage"
+            )
+    if track == "dubbing":
+        binding = bundle.competition_item
+        languages = dubbing_languages
+        index = int(row["item_index"])
+        expected_dubbing = (
+            index,
+            str(row["input_sha256"]),
+            str(row["reference_sha256"]),
+            languages[index] if index < len(languages) else None,
+            str(row["item_commitment"]),
+        )
+        actual_dubbing = (
+            None
+            if binding is None
+            else (
+                binding.item_index,
+                binding.input_sha256,
+                binding.reference_sha256,
+                binding.dubbing_language,
+                binding.item_commitment,
+            )
+        )
+        if (
+            bundle.stage.value != "competition_sealed"
+            or expected_dubbing[3] is None
+            or actual_dubbing != expected_dubbing
+        ):
+            raise CompetitionEvidenceError(
+                f"competition subject {subject_id!r} audit bundle {digest} has "
+                "no valid manifest-bound dubbing item preimage"
             )
     if track == "upscaling":
         binding = bundle.competition_item
@@ -704,6 +752,102 @@ def _read_packet(
             "disagrees with its packet-bound DB value"
         )
     return packet
+
+
+#: The largest plan or votes file read back (a plan lists every candidate with its
+#: packet digests, every item and every (finalist, item) mix).
+_MAX_LISTENING_FILE_BYTES = 8 * 1024 * 1024
+
+
+def _listening_file(store: AuditStore, payload: Mapping[str, Any], name: str) -> tuple[bytes, str, int]:
+    digest, size = str(payload[f"{name}_sha256"]), int(payload[f"{name}_bytes"])
+    data = store.get_digest_limited(ArtifactKind.MANIFEST, digest, max_bytes=_MAX_LISTENING_FILE_BYTES)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise CompetitionEvidenceError(f"the published listening {name} is not the registered one")
+    return data, digest, size
+
+
+def _listening_evidence(
+    conn: sqlite3.Connection,
+    store: AuditStore,
+    *,
+    competition_id: str,
+    manifest: Any,
+    competition_input: CompetitionInput,
+    census_by_hotkey: Mapping[str, MinerCensusEntry],
+) -> tuple[CompetitionListeningInput, ListeningEvidence] | None:
+    """The listening round's part of the evidence: what the competition input binds
+    (the plan and the votes by digest, the outcome) and the files themselves, with the
+    scores of the packets of every plan candidate that is no longer a subject.
+    ``competition_input`` is the input without its round."""
+    block = listening_block(manifest)
+    if block is None:
+        return None
+    from vidaio.competition import listening as rounds
+    from vidaio.competition.economic_result import listening_outcome
+    from vidaio.competition.listening_evidence import (
+        candidate_packet_scores,
+        manifest_binding_problems,
+    )
+
+    plan_event = listening_event(conn, competition_id, EVENT_LISTENING_PLAN_BUILT)
+    if plan_event is None:
+        return (
+            CompetitionListeningInput(
+                finalists=block.finalists, min_listeners=block.min_listeners,
+                items_per_language=block.items_per_language, outcome="no_plan",
+            ),  # fmt: skip
+            ListeningEvidence(plan=None),
+        )
+    votes_event = listening_event(conn, competition_id, EVENT_LISTENING_VOTES_REGISTERED)
+    try:
+        plan_bytes, plan_digest, plan_size = _listening_file(store, plan_event, "plan")
+        votes = None
+        if votes_event is not None:
+            votes = _listening_file(store, votes_event, "votes")
+        plan = rounds.load_plan(plan_bytes)
+        votes_doc = None if votes is None else rounds.load_votes(votes[0])
+        outcome, _places = listening_outcome(
+            competition_input, plan, votes_doc, min_listeners=block.min_listeners
+        )
+        bound = CompetitionListeningInput(
+            finalists=block.finalists,
+            min_listeners=block.min_listeners,
+            items_per_language=block.items_per_language,
+            plan_digest=plan_digest,
+            plan_bytes=plan_size,
+            votes_digest=None if votes is None else votes[1],
+            votes_bytes=None if votes is None else votes[2],
+            outcome=outcome,
+        )
+        problems = manifest_binding_problems(
+            manifest, competition_input.model_copy(update={"listening": bound}), plan
+        )
+        problems += rounds.plan_identity_problems(
+            plan, {hotkey: entry.coldkey for hotkey, entry in census_by_hotkey.items()}
+        )
+        if problems:
+            raise CompetitionEvidenceError("; ".join(problems[:4]))
+        # every candidate is tied to this competition by its bundles; a gone one's
+        # score is recomputed from its own packets, never taken from the plan
+        candidate_scores = candidate_packet_scores(store, competition_input, plan)
+    except CompetitionEvidenceError as exc:
+        raise CompetitionEvidenceError(
+            f"competition {competition_id!r} listening round cannot be used: {exc}"
+        ) from exc
+    except Exception as exc:
+        raise CompetitionEvidenceError(
+            f"competition {competition_id!r} listening files cannot be used: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    return (
+        bound,
+        ListeningEvidence(
+            plan=plan_bytes,
+            votes=None if votes is None else votes[0],
+            candidate_packet_scores=candidate_scores,
+        ),
+    )
 
 
 def build_competition_epoch_evidence(
@@ -892,6 +1036,11 @@ def build_competition_epoch_evidence(
             frame_factor=(
                 INTERPOLATION_FRAME_FACTOR if manifest.track == "interpolation" else None
             ),
+            dubbing_language=(
+                manifest.dubbing.languages[int(row["item_index"])]
+                if manifest.track == "dubbing"
+                else None
+            ),
         )
         for row in item_rows
     )
@@ -1020,6 +1169,9 @@ def build_competition_epoch_evidence(
                 expected_hotkey=hotkey,
                 manifest_digest=competition.manifest_digest,
                 track=manifest.track,
+                dubbing_languages=(
+                    () if manifest.dubbing is None else manifest.dubbing.languages
+                ),
             )
             if packet.content_digest != bundle.miner_output.digest:
                 raise CompetitionEvidenceError(
@@ -1167,7 +1319,22 @@ def build_competition_epoch_evidence(
         items=audit_items,
         subjects=tuple(subjects),
     )
-    result = derive_competition_result(competition_input, packet_scores)
+    listening = _listening_evidence(
+        conn,
+        store,
+        competition_id=selected,
+        manifest=manifest,
+        competition_input=competition_input,
+        census_by_hotkey=census_by_hotkey,
+    )
+    if listening is not None:
+        # the same input, now with its round, validated as a whole again
+        competition_input = CompetitionInput.model_validate(
+            {**dict(competition_input), "listening": listening[0]}
+        )
+    result = derive_competition_result(
+        competition_input, packet_scores, None if listening is None else listening[1]
+    )
     best = winner(result)
     if best is None:
         # Nobody met the anchored podium conditions: there is no economic result to
@@ -1215,6 +1382,8 @@ def build_competition_epoch_evidence(
         scored_items=tuple(scored_items),
         packet_scores=packet_scores,
         result=result,
+        listening=None if listening is None else listening[1],
+        manifest=manifest,
     )
 
 

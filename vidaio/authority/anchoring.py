@@ -136,6 +136,7 @@ async def _anchor_with_durable_submission(
     on_phase: Callable[[str], None], search_blocks: int, confirmation_depth: int,
     verification_timeout_seconds: float, verification_poll_seconds: float,
     on_expired: Callable[[], None] | None,
+    on_rejected: Callable[[], None] | None = None,
 ) -> AnchorRecord:
     submission = index.get_anchor_submission(finalized.epoch_id)
     if submission is not None and submission.outcome == "operator_acknowledged":
@@ -183,13 +184,33 @@ async def _anchor_with_durable_submission(
         try:
             await chain.submit_authority_anchor(submission.submission)
         except Exception as exc:
-            # A lost response is not proof of failed dispatch. Only read the known
-            # signed hash from now on, including on the next tick/process restart.
-            logging.getLogger("authority-finalizer").warning(
-                "authority anchor dispatch uncertain; confirming durable hash",
-                extra={"fields": {"epoch_id": finalized.epoch_id, "extrinsic_hash": txid,
-                                  "error": str(exc)}},
-            )
+            from vidaio.chain.bittensor_adapter import AuthorityAnchorRejected
+
+            if isinstance(exc, AuthorityAnchorRejected):
+                # The node answered: it did not take these bytes. Nothing is sent
+                # again. The durable hash still goes through confirmation below,
+                # where it can only be proven absent once its era has passed.
+                if on_rejected is not None:
+                    on_rejected()
+                logging.getLogger("authority-finalizer").error(
+                    "authority anchor rejected by the node; it is never sent again "
+                    "and its hash can only expire",
+                    extra={"fields": {
+                        "epoch_id": finalized.epoch_id, "extrinsic_hash": txid,
+                        "code": exc.code, "reason": exc.reason, "kind": exc.kind,
+                        "nonce": submission.submission.get("nonce"),
+                        "submit_block": submission.submission.get("submit_block"),
+                    }},
+                )
+            else:
+                # A lost response is not proof of failed dispatch. Only read the
+                # known signed hash from now on, including on the next tick/process
+                # restart.
+                logging.getLogger("authority-finalizer").warning(
+                    "authority anchor dispatch uncertain; confirming durable hash",
+                    extra={"fields": {"epoch_id": finalized.epoch_id, "extrinsic_hash": txid,
+                                      "error": str(exc)}},
+                )
         finally:
             on_phase("anchor_confirm")
     else:
@@ -262,6 +283,7 @@ async def anchor_epoch(
     search_blocks: int = 60,
     confirmation_depth: int = 20,
     on_expired: Callable[[], None] | None = None,
+    on_rejected: Callable[[], None] | None = None,
 ) -> AnchorRecord:
     """Anchor the finalized epoch's log_digest on chain and record the txid.
 
@@ -313,6 +335,7 @@ async def anchor_epoch(
                 on_phase=phase, search_blocks=search_blocks, confirmation_depth=confirmation_depth,
                 verification_timeout_seconds=verification_timeout_seconds,
                 verification_poll_seconds=verification_poll_seconds, on_expired=on_expired,
+                on_rejected=on_rejected,
             )
         if pending is not None or any(callable(method) for method in split_methods):
             raise AnchorSubmissionHold("chain adapter cannot safely resume durable anchor evidence")

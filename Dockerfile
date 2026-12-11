@@ -23,8 +23,87 @@
 #   * the repo installed editable, with the dependency layer separated from the
 #     source layer so a code edit rebuilds in seconds (only the tiny editable
 #     re-register runs; the heavy dependency wheel layer stays cached).
+#   * the dubbing measurement environment under /opt/vidaio/dubbing: a Python 3.12
+#     interpreter, the measurement tool's packages installed from their hash lock,
+#     and its four models, fetched and checked against their pins while the image
+#     is built (the `dubbing-measure` stage below). The scoring worker starts the
+#     tool there as a subprocess; nothing of it is in the worker's own environment.
 
 FROM ghcr.io/astral-sh/uv:0.10.2@sha256:94a23af2d50e97b87b522d3cea24aaf8a1faedec1344c952767434f69585cbf9 AS uv-bin
+
+# --- the dubbing measurement environment ---------------------------------------------
+# The measurement tool vendored under vidaio/scoring/dubbing_measure pins its packages
+# for Python 3.12, and its torch and numpy are other versions than the worker's, so it
+# has an interpreter and an environment of its own. Debian 12 has no Python 3.12 and
+# this image never lets uv download an interpreter, so the interpreter is the official
+# image's, pinned by digest like every other base here. Three things are built, each
+# under the path it has in the release image (an environment names its interpreter by
+# path, so it is made where it will lie):
+#
+#   /opt/vidaio/dubbing/python   the interpreter: CPython 3.12.16, its standard library
+#   /opt/vidaio/dubbing/venv     the environment, from vidaio/scoring_worker/dubbing_measure.lock
+#                                with hashes required (the command in the lock's head)
+#   /opt/vidaio/dubbing/models   the model files, fetched by the tool's own fetch.py,
+#                                which checks every file against its pin (about 3.3 GB
+#                                from Hugging Face and github.com)
+#
+# The stage reads two things from the build context, the lock and the tool's folder,
+# and nothing else: a change anywhere else in the source leaves it, and the 5 GB layer
+# the release takes from it, in the build cache. The worker's runtime commitment for
+# this track (vidaio/scoring_worker/dubbing_runtime.py) binds the lock's content, the
+# tool's files, the model files and the interpreter's version; it does not bind a
+# path, so the folders above are a convention of this image and not part of it.
+FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS dubbing-measure
+
+COPY --from=uv-bin /uv /usr/local/bin/uv
+
+ENV UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    PYTHONDONTWRITEBYTECODE=1
+
+# The interpreter, taken out of /usr/local (where the release image keeps the worker's
+# Python 3.13) into a prefix of its own. It finds its library beside itself
+# ($ORIGIN/../lib); the installer the official image ships in site-packages is left
+# behind. The check runs it from the new prefix with every module that needs a system
+# library.
+RUN mkdir -p /opt/vidaio/dubbing/python/bin /opt/vidaio/dubbing/python/lib \
+ && cp -a /usr/local/bin/python3.12 /opt/vidaio/dubbing/python/bin/python3.12 \
+ && cp -a /usr/local/lib/libpython3.12.so.1.0 /opt/vidaio/dubbing/python/lib/libpython3.12.so.1.0 \
+ && cp -a /usr/local/lib/python3.12 /opt/vidaio/dubbing/python/lib/python3.12 \
+ && rm -rf /opt/vidaio/dubbing/python/lib/python3.12/site-packages \
+ && mkdir /opt/vidaio/dubbing/python/lib/python3.12/site-packages \
+ && /opt/vidaio/dubbing/python/bin/python3.12 -I -B -c "import sys; assert sys.prefix == '/opt/vidaio/dubbing/python', sys.prefix; import bz2, ctypes, hashlib, lzma, sqlite3, ssl, uuid, zlib" \
+ && uv venv --python /opt/vidaio/dubbing/python/bin/python3.12 /opt/vidaio/dubbing/venv
+
+# The packages: the committed lock, hashes required. PyTorch's index is named again
+# because the lock holds no index line; the index strategy is the one the lock was
+# made with.
+COPY vidaio/scoring_worker/dubbing_measure.lock /opt/vidaio/dubbing/build/dubbing_measure.lock
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --python /opt/vidaio/dubbing/venv/bin/python --require-hashes \
+      --index-strategy unsafe-best-match \
+      --extra-index-url https://download.pytorch.org/whl/cpu \
+      -r /opt/vidaio/dubbing/build/dubbing_measure.lock
+
+# The models: the tool's fetch.py, started the way the scoring worker starts the tool
+# (its folder loaded as the package `dubbing_measure` under -I -B). It ends in an error
+# unless every file has its pinned hash. What it fetched is made readable for the
+# release's unprivileged user (a downloaded weights file is created 0600) and writable
+# for nobody.
+COPY vidaio/scoring/dubbing_measure /opt/vidaio/dubbing/build/dubbing_measure
+RUN /opt/vidaio/dubbing/venv/bin/python -I -B -c "\
+import importlib.util, runpy, sys; \
+folder = sys.argv[1]; \
+spec = importlib.util.spec_from_file_location('dubbing_measure', folder + '/__init__.py', submodule_search_locations=[folder]); \
+package = importlib.util.module_from_spec(spec); \
+sys.modules['dubbing_measure'] = package; \
+spec.loader.exec_module(package); \
+sys.argv = ['dubbing_measure.fetch', '--models', sys.argv[2]]; \
+runpy.run_module('dubbing_measure.fetch', run_name='__main__', alter_sys=True)" \
+      /opt/vidaio/dubbing/build/dubbing_measure /opt/vidaio/dubbing/models \
+ && rm -rf /opt/vidaio/dubbing/build \
+ && find /opt/vidaio/dubbing/models -name '*.lock' -type f -delete \
+ && chmod -R a+rX,go-w /opt/vidaio/dubbing/models
 
 FROM python:3.13-slim-bookworm@sha256:00faa2debb87529f9f0764e9491d8ba400a3678976616c3bd7cb193745ac20d1 AS runtime
 
@@ -67,6 +146,15 @@ ENV PYTHONUNBUFFERED=1 \
     TORCH_HOME=/opt/vidaio/torch
 
 WORKDIR /app
+
+# --- the dubbing measurement environment (built above) -------------------------------
+# One layer of about 5 GB, before every layer a change of the worker's own
+# dependencies or source rebuilds. It is root's and read-only to the release's user.
+COPY --from=dubbing-measure /opt/vidaio/dubbing /opt/vidaio/dubbing
+# The interpreter and the environment come from another image than this stage's base:
+# every module of the standard library that needs a system library, and every package
+# of the environment with native code, has to load here, where they will run.
+RUN /opt/vidaio/dubbing/venv/bin/python -I -B -c "import sys; assert sys.base_prefix == '/opt/vidaio/dubbing/python', sys.base_prefix; import bz2, ctypes, hashlib, lzma, sqlite3, ssl, uuid, zlib; import av, ctranslate2, faster_whisper, numpy, onnxruntime, pyloudnorm, soundfile, soxr, torch, torchaudio"
 
 # --- locked production dependency layer ---------------------------------------------
 # `uv.lock` is the source of truth.  The release runtime deliberately installs all
@@ -151,6 +239,26 @@ RUN printf '%s\n' \
       --verify-runtime-manifest /app/runtime-release-manifest.json >/dev/null \
  && mkdir -p /opt/vidaio/torch \
  && chown -R 10001:10001 /opt/vidaio/torch
+
+# The scoring worker of this image measures dubbing: its configuration section
+# scoring_worker.dubbing names the environment built in the dubbing-measure stage. The
+# thread count is part of the runtime commitment a dubbing competition's manifest
+# anchors, so it is stated here and not left to a default; the time settings keep the
+# defaults of vidaio/scoring_worker/config.py. Only the release sets these: the build's
+# dependency smoke and the test image run without them, as a worker that does not score
+# dubbing. Whether a dubbing competition may be created at all is another switch
+# (competition.dubbing_enabled), which this image leaves off.
+ENV VIDAIO__SCORING_WORKER__DUBBING__PYTHON=/opt/vidaio/dubbing/venv/bin/python \
+    VIDAIO__SCORING_WORKER__DUBBING__MODELS=/opt/vidaio/dubbing/models \
+    VIDAIO__SCORING_WORKER__DUBBING__THREADS=8
+
+# The measurement environment as the release holds it, under exactly those settings:
+# the interpreter starts from its own prefix beside the worker's Python 3.13, and the
+# worker can state its runtime commitment for the track, which fails unless every model
+# file has its pinned hash, every installed package is the lock's and the tool's folder
+# holds nothing but the tool. No measurement is run in the build (one run loads 8 GB of
+# models). The line it prints is the commitment a manifest has to anchor.
+RUN python scripts/verify_release_dependencies.py --dubbing-runtime-only
 
 # Bittensor inspects the process home even for wallet-free reads. Keep the system
 # account non-login/nonpersistent, but resolve its runtime home into the fresh,

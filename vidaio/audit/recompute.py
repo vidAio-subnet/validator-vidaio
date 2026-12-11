@@ -61,6 +61,7 @@ from vidaio.audit.commitments import verify_merkle_proof
 from vidaio.audit.canonical import canonical_json_bytes, sha256_hex
 from vidaio.audit.store import ArtifactKind, ArtifactRef, AuditStore, IntegrityError
 from vidaio.competition.item_commitment import (
+    dubbing_item_commitment,
     evaluation_item_commitment,
     interpolation_item_commitment,
     removal_item_commitment,
@@ -138,6 +139,10 @@ DEFAULT_TOLERANCES: Mapping[str, float] = MappingProxyType(
         "interp_hold_lpips_vgg": 1e-5,
         "interp_blend_lpips_vgg": 1e-5,
         "interp_kept_change": 1e-6,
+        # Dubbing has no entry here: its flat metrics compare exactly, and its measured
+        # values are in the breakdown, compared by their own check
+        # (dubbing_lines_recompute) under the tolerances the manifest states, which are
+        # zero unless it states one (vidaio/scoring/dubbing_formula.py).
         "final_score": 1e-5,
         "score": 1e-5,
     }
@@ -214,6 +219,162 @@ class CompetitionAuditContext:
     mask_stream_index: int | None = None
     #: Frame interpolation: output frames per input frame interval (committed).
     frame_factor: int | None = None
+    #: Dubbing: the language the item is dubbed into (committed).
+    dubbing_language: str | None = None
+
+
+def _dubbing_binding_problems(
+    bundle: AuditBundle,
+    context: CompetitionAuditContext,
+    manifest: Mapping[str, Any] | None,
+) -> list[str]:
+    """Dubbing counterpart of the removal preimage checks: the bundle, the epoch
+    evidence and the anchored manifest must all name the same served bundle, scoring
+    bundle and language at the same committed index."""
+    problems: list[str] = []
+    binding = bundle.competition_item
+    context_binding = (
+        context.item_index,
+        context.input_sha256,
+        context.reference_sha256,
+        context.dubbing_language,
+        context.item_commitment,
+    )
+    if binding is None or any(value is None for value in context_binding):
+        return ["dubbing competition item commitment preimage is incomplete"]
+    if (
+        binding.item_index,
+        binding.input_sha256,
+        binding.reference_sha256,
+        binding.dubbing_language,
+        binding.item_commitment,
+    ) != context_binding:
+        problems.append("bundle dubbing item preimage differs from epoch evidence")
+    if (
+        bundle.challenge_input.digest != binding.input_sha256
+        or bundle.reference_original is None
+        or bundle.reference_original.digest != binding.reference_sha256
+    ):
+        problems.append("bundle media refs differ from the dubbing item preimage")
+    try:
+        derived = dubbing_item_commitment(
+            competition_id=context.competition_id,
+            item_index=binding.item_index,
+            input_sha256=binding.input_sha256,
+            reference_sha256=binding.reference_sha256,
+            language=str(binding.dubbing_language or ""),
+        )
+    except ValueError as exc:
+        problems.append(f"dubbing item preimage is invalid: {exc}")
+        return problems
+    if derived != binding.item_commitment:
+        problems.append("dubbing item commitment does not hash its preimage")
+    if manifest is not None:
+        commitments = manifest.get("evaluation_item_commitments")
+        if (
+            not isinstance(commitments, list)
+            or binding.item_index >= len(commitments)
+            or commitments[binding.item_index] != derived
+        ):
+            problems.append("dubbing item is not at its committed manifest index")
+        block = manifest.get("dubbing")
+        languages = block.get("languages") if isinstance(block, Mapping) else None
+        if (
+            not isinstance(languages, list)
+            or binding.item_index >= len(languages)
+            or languages[binding.item_index] != binding.dubbing_language
+        ):
+            problems.append("dubbing item language is not the manifest's for its index")
+    return problems
+
+
+#: A dubbing packet whose verdicts differ from the auditor's at a value's stated
+#: tolerance, within the manifest's cap: accepted, and never reported as clean.
+DUBBING_VERDICT_AT_LIMIT = "DUBBING_VERDICT_AT_LIMIT"
+
+
+def _dubbing_lines_check(
+    packet: "ScorePacketShape",
+    recomputed: "RecomputedScore",
+    manifest: Mapping[str, Any] | None,
+    *,
+    strict: bool,
+) -> tuple["CheckResult", str | None]:
+    """Compare a dubbing packet's per-line values with the recompute's, value by value.
+
+    The comparison is exact unless the manifest states a tolerance for a value
+    (``dubbing.audit_tolerances``); the packet's own verdicts and score have to follow
+    from its own values (vidaio/scoring/dubbing_formula.py, compare_breakdowns).
+
+    With a stated tolerance a pass or fail may differ between the packet and the
+    recompute where a value lies within its tolerance of the limit. More such verdicts
+    than the manifest's cap (``dubbing.audit_max_flips``, 0 unless stated) is a
+    mismatch. Up to the cap the packet's outcome stands, and the check is reported as
+    not verified (a skipped check, which strict mode does not pass) with the lines
+    named: such a packet is never reported clean. The second return value is then the
+    reason the packet's own final score stands.
+    """
+    from vidaio.scoring.dubbing_formula import (
+        DubbingBreakdown,
+        DubbingRules,
+        compare_breakdowns,
+    )
+
+    name = "dubbing_lines_recompute"
+    if packet.breakdown is None and recomputed.breakdown is None:
+        return _ok(name, "no line was measured on either side"), None
+    if packet.breakdown is None or recomputed.breakdown is None:
+        return (
+            _fail(name, SCORE_MISMATCH, "one side measured the lines and the other did not"),
+            None,
+        )
+    block = manifest.get("dubbing") if isinstance(manifest, Mapping) else None
+    try:
+        if not isinstance(block, Mapping):
+            raise ValueError("the manifest has no dubbing block")
+        rules = DubbingRules.model_validate(block.get("rules"))
+        recorded = DubbingBreakdown.model_validate(packet.breakdown)
+        fresh = DubbingBreakdown.model_validate(recomputed.breakdown)
+        tolerances = block.get("audit_tolerances") or {}
+        max_flips = int(block.get("audit_max_flips") or 0)
+        comparison = compare_breakdowns(
+            recorded=recorded, fresh=fresh, rules=rules, tolerances=tolerances
+        )
+    except (ValueError, TypeError) as exc:
+        return (
+            _fail(name, RECOMPUTE_ERROR, f"dubbing rules or breakdown cannot be read: {exc}"),
+            None,
+        )
+    problems = list(comparison.problems)
+    if recorded.measure_runtime != block.get("measure_runtime"):
+        problems.append("the packet was not measured under the manifest's measurement runtime")
+    final_metric = packet.numeric_metrics().get("final_score")
+    if final_metric is None or abs(final_metric - recorded.final) > 1e-9:
+        problems.append("the packet's final_score metric is not its breakdown's final")
+    if abs(packet.score - (recorded.final if packet.gate_passed else 0.0)) > 1e-9:
+        problems.append("the packet's score is not its breakdown's final")
+    if problems:
+        more = f"; and {len(problems) - 8} more" if len(problems) > 8 else ""
+        return _fail(name, SCORE_MISMATCH, "; ".join(problems[:8]) + more), None
+    flips = comparison.flips
+    if not flips:
+        return _ok(name), None
+    named = ", ".join(flips[:12]) + (", ..." if len(flips) > 12 else "")
+    if len(flips) > max_flips:
+        return (
+            _fail(
+                name,
+                SCORE_MISMATCH,
+                f"{len(flips)} verdict(s) differ from the recompute at a stated tolerance, "
+                f"over the manifest's cap of {max_flips}: {named}",
+            ),
+            None,
+        )
+    reason = (
+        f"{len(flips)} verdict(s) differ from the recompute where a value lies within its "
+        f"stated tolerance of the limit (the manifest allows {max_flips}): {named}"
+    )
+    return _skip(name, DUBBING_VERDICT_AT_LIMIT, reason, strict=strict), reason
 
 
 def _interpolation_binding_problems(
@@ -502,6 +663,15 @@ class RecomputedScore(BaseModel):
 
 class ContentRecomputeUnavailable(Exception):
     """Complete content evidence cannot be fetched; never a fabricated result."""
+
+
+class MeasurementUnavailable(ContentRecomputeUnavailable):
+    """The recomputer cannot make the measurement a packet was made with: its own
+    measurement environment is missing or is not the one the competition committed to,
+    or it does not reproduce the item's sealed yardstick. That says nothing about the
+    packet, so the recompute is a skipped check with the reason, like evidence that
+    cannot be fetched: never a failure, and never a pass. (Dubbing raises it; the
+    measurement there is an external tool in an environment of its own.)"""
 
 
 class ScoreRecomputer(Protocol):
@@ -1117,7 +1287,7 @@ def verify_bundle(
             and bundle.stage is LifecycleStage.PRE_REVEAL
         )
         or (
-            competition_context.track in ("upscaling", "removal", "interpolation")
+            competition_context.track in ("upscaling", "removal", "interpolation", "dubbing")
             and bundle.stage is LifecycleStage.COMPETITION_SEALED
         )
     )
@@ -1350,6 +1520,14 @@ def verify_bundle(
             if ArtifactKind.REFERENCE_ORIGINAL not in artifacts:
                 manifest_problems.append(
                     "interpolation full-rate reference is unavailable or unreleased"
+                )
+        if competition_context.track == "dubbing":
+            manifest_problems.extend(
+                _dubbing_binding_problems(bundle, competition_context, competition_manifest)
+            )
+            if ArtifactKind.REFERENCE_ORIGINAL not in artifacts:
+                manifest_problems.append(
+                    "dubbing scoring bundle is unavailable or unreleased"
                 )
         if manifest_problems:
             checks.append(
@@ -2025,6 +2203,19 @@ def verify_bundle(
                     tol,
                 )
             )
+            # Dubbing: the per-line values are compared by their own check, exactly unless
+            # the manifest states a tolerance. Where it does and a verdict at its limit
+            # differs within the manifest's cap, the packet's own final score stands and
+            # the item is reported as not verified (never clean).
+            dubbing_reason: str | None = None
+            if packet.track == "dubbing" or (
+                isinstance(recomputed.breakdown, Mapping)
+                and recomputed.breakdown.get("kind") == "dubbing"
+            ):
+                dubbing_check, dubbing_reason = _dubbing_lines_check(
+                    packet, recomputed, competition_manifest, strict=strict
+                )
+                checks.append(dubbing_check)
             if recorded_keys != recomputed_keys:
                 checks.append(
                     _fail(
@@ -2048,6 +2239,8 @@ def verify_bundle(
                     and metric in hysteresis_metric_exceptions
                 ):
                     checks.append(_ok(name, hysteresis_reason))
+                elif dubbing_reason is not None and metric == "final_score":
+                    checks.append(_ok(name, dubbing_reason))
                 else:
                     checks.append(
                         _fail(
@@ -2066,6 +2259,10 @@ def verify_bundle(
                 packet, recomputed, tolerance=allowed
             ):
                 checks.append(_ok("score_recompute:score", hysteresis_reason))
+            elif dubbing_reason is not None and _scores_are_internally_honest(
+                packet, recomputed, tolerance=allowed
+            ):
+                checks.append(_ok("score_recompute:score", dubbing_reason))
             else:
                 checks.append(
                     _fail(

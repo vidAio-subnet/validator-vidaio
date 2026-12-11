@@ -4,7 +4,8 @@ The database completion event is useful for visibility/cutoff selection only. It
 never an economic clock: callers must supply the finalized epoch close-block
 ``applied_at`` plus the active executable-baseline registry record. Stored human
 ``final_rank`` and review flags are ignored; earning order is always
-``(-score, hotkey, uid)``.
+``(-score, hotkey, uid)``, after the contenders a dubbing competition's listening
+round placed (their places are given by the caller, from the round's published files).
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from typing import Mapping, Protocol
 
 from vidaio.competition import repository as repo
 from vidaio.competition.states import Phase
-from vidaio.tokenomics.state import CompetitionResult, ContenderResult
+from vidaio.tokenomics.state import CompetitionResult, ContenderResult, result_order_key
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -121,12 +122,15 @@ def build_competition_result(
     applied_at: datetime,
     active_baseline: ActiveBaselineProvenance,
     uid_by_hotkey: Mapping[str, int],
+    listening_places: Mapping[str, int] | None = None,
 ) -> CompetitionResult:
     """Build a score-derived diagnostic result for one completed competition.
 
     This adapter does not claim its DB aggregates are authoritative epoch evidence;
     production constructs the same result from committed packet matrices. It exists
     for previews and consistency checks and deliberately refuses unresolved identities.
+    A competition with a listening round needs ``listening_places`` (hotkey -> place,
+    empty when the round placed nobody): the database alone cannot order it.
     """
     comp = repo.get_competition(conn, competition_id)
     if comp is None:
@@ -140,6 +144,15 @@ def build_competition_result(
             "applied_at must be the timezone-aware finalized epoch close time"
         )
     baseline_version, baseline_digest = _validated_baseline(active_baseline)
+    if listening_places is None and comp.track == "dubbing":
+        from vidaio.competition.listening_round import listening_block
+
+        if listening_block(repo.get_manifest(conn, competition_id)) is not None:
+            raise ResultNotReady(
+                f"competition {competition_id} has a listening round: its order needs the "
+                "places from the round's published plan and votes"
+            )
+    places = listening_places or {}
 
     records = repo.list_contenders(conn, competition_id)
     baselines = [record for record in records if _is_baseline(record)]
@@ -165,13 +178,14 @@ def build_competition_result(
                 hotkey=record.hotkey,
                 uid=uid_by_hotkey[record.hotkey],
                 score=float(record.final_score),
+                listening_place=places.get(record.hotkey),
             )
         )
     if not contenders:
         raise ResultNotReady(
             f"competition {competition_id} has no payable built contender"
         )
-    contenders.sort(key=lambda value: (-value.score, value.hotkey, value.uid))
+    contenders.sort(key=result_order_key)
     manifest = repo.get_manifest(conn, competition_id)
     return CompetitionResult(
         competition_id=competition_id,
@@ -195,7 +209,17 @@ def result_payload(result: CompetitionResult) -> dict[str, object]:
         "baseline_version": result.baseline_version,
         "baseline_artifact_digest": result.baseline_artifact_digest,
         "contenders": [
-            {"hotkey": contender.hotkey, "uid": contender.uid, "score": contender.score}
+            {
+                "hotkey": contender.hotkey,
+                "uid": contender.uid,
+                "score": contender.score,
+                # a contender a listening round placed (absent everywhere else)
+                **(
+                    {}
+                    if contender.listening_place is None
+                    else {"listening_place": contender.listening_place}
+                ),
+            }
             for contender in result.contenders
         ],
     }

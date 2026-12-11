@@ -1,0 +1,17 @@
+{
+ "source": "the dubbing measurement repository of VIDAIO.IO, folder measure/",
+ "commit": "9b3699b",
+ "version": "0.1.0",
+ "licence": "Apache-2.0, Copyright 2026 VIDAIO.IO",
+ "sha256": {
+  "__init__.py": "2e259d4316ede8d390973b09cc2be5fc582e821a01fe192a8efe49ba5b80e663",
+  "__main__.py": "ad240eed118185d21004374602a29cc06ac68139144c2314ce43f0dc482e134a",
+  "clip.py": "da3459ba1e45dd30e075ef41a400d257501e6bd04406fe29bfeb1902bc885df8",
+  "compare.py": "9f838e7acd33455004c0f72e4f049f99fdc5a84a0d8e41a8794ac28cb9858ffa",
+  "fetch.py": "ed09172c859a804a4ca6e6792c0fadc82e716b8cfcb325c3c09f0a9bf3a268e3",
+  "models.py": "2b096d43fe54c4ec71288d20d166a21c140c0d5a03f2ed8839c594c549ae6027",
+  "requirements.txt": "89874404698bb98453201bab38b1e1278b939a4a9c27aeca317b08953f981783",
+  "sound.py": "571dfefb40fa83c029690b4c9c6cf8f218562f8144c0c649efdc98ca78bd0bfd",
+  "text.py": "d8a6d251d9908893e9eb942afb44b6b68e4fea194149ec23a251b1e114c87df4"
+ }
+}

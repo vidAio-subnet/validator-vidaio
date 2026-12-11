@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import httpx
 from pydantic import ValidationError
@@ -25,6 +26,8 @@ from vidaio.competition.item_commitment import (
     REMOVAL_MASK_STREAM_INDEX,
 )
 from vidaio.competition.interfaces import BatchItem, BatchOutput, ScorePacket
+from vidaio.scoring.dubbing_formula import rules_json
+from vidaio.scoring.dubbing_item import bundle_item_size
 from vidaio.scoring.result import ItemScore
 from vidaio.services.protocol import (
     SCORER_RUNTIME_BACKEND_KEY,
@@ -35,6 +38,83 @@ from vidaio.services.protocol import (
     fetch_scorer_runtime_contract,
     require_matching_scorer_runtime_contract,
 )
+
+
+#: The time one /score call for a dubbing item is given, when the orchestrator's config
+#: says nothing else (orchestrator.dubbing_scoring_timeout_*): above the worker's own
+#: budget for such a request by the margin every track's call has.
+DUBBING_TIMEOUT_BASE_SECONDS = 1600.0
+DUBBING_TIMEOUT_PER_LINE = 480.0
+DUBBING_TIMEOUT_PER_CLIP_SECOND = 20.0
+
+
+def dubbing_scoring_timeout(
+    clip_seconds: float,
+    lines: int,
+    *,
+    base_seconds: float = DUBBING_TIMEOUT_BASE_SECONDS,
+    per_line: float = DUBBING_TIMEOUT_PER_LINE,
+    per_clip_second: float = DUBBING_TIMEOUT_PER_CLIP_SECOND,
+) -> float:
+    """Seconds one /score call for a dubbing item of this size may take: by the lines of
+    its script (the measurement works line by line) and the length of its clip."""
+    return (
+        float(base_seconds)
+        + float(per_line) * max(0, int(lines))
+        + float(per_clip_second) * max(0.0, float(clip_seconds))
+    )
+
+
+def dubbing_timeouts_problem(orchestrator: Any, worker_dubbing: Any) -> str | None:
+    """Why the orchestrator's wait for a dubbing /score call could end before the
+    worker's own budget for the request, or ``None``. The worker gives a request its
+    fixed part and four runs (``request_base_seconds`` + 4 x (``timeout_base_seconds``
+    + ``timeout_per_line`` x lines + ``timeout_per_clip_second`` x clip), the cap only
+    lowering it); the orchestrator's three terms have to be at or above those, for every
+    item size. Checked where both configurations are known (the local stack refuses to
+    start the orchestrator otherwise)."""
+    from vidaio.scoring_worker.dubbing_pipeline import RUNS_PER_REQUEST
+
+    pairs = (
+        (
+            "dubbing_scoring_timeout_base_seconds",
+            orchestrator.dubbing_scoring_timeout_base_seconds,
+            worker_dubbing.request_base_seconds + RUNS_PER_REQUEST * worker_dubbing.timeout_base_seconds,
+        ),
+        (
+            "dubbing_scoring_timeout_per_line",
+            orchestrator.dubbing_scoring_timeout_per_line,
+            RUNS_PER_REQUEST * worker_dubbing.timeout_per_line,
+        ),
+        (
+            "dubbing_scoring_timeout_per_clip_second",
+            orchestrator.dubbing_scoring_timeout_per_clip_second,
+            RUNS_PER_REQUEST * worker_dubbing.timeout_per_clip_second,
+        ),
+    )
+    short = [f"{name} {mine} < {theirs}" for name, mine, theirs in pairs if float(mine) < float(theirs)]
+    if short:
+        return (
+            "the orchestrator would stop waiting for a dubbing /score call before the "
+            "worker's own budget ends: " + "; ".join(short)
+        )
+    return None
+
+
+def dubbing_score_params(dubbing, item_index: int) -> dict[str, float | int | str]:
+    """The scoring parameters of one dubbing item, from the manifest's dubbing block.
+
+    ``rules`` travels as JSON text (score parameters are flat values); the worker and
+    the auditor parse the same text back into the same rule set."""
+    if dubbing is None or not 0 <= item_index < len(dubbing.languages):
+        raise ScoringClientError(
+            f"the manifest names no dubbing language for item {item_index}"
+        )
+    return {
+        "language": dubbing.languages[item_index],
+        "rules": rules_json(dubbing.rules),
+        "measure_runtime": dubbing.measure_runtime,
+    }
 
 
 class ScoringClientError(Exception):
@@ -114,6 +194,9 @@ class HttpScoringClient:
         inputs_dir: str | Path,
         outputs_dir: str | Path,
         timeout_seconds: float = 300.0,
+        dubbing_timeout_base_seconds: float = DUBBING_TIMEOUT_BASE_SECONDS,
+        dubbing_timeout_per_line: float = DUBBING_TIMEOUT_PER_LINE,
+        dubbing_timeout_per_clip_second: float = DUBBING_TIMEOUT_PER_CLIP_SECOND,
         transport: httpx.BaseTransport | None = None,
         expected_runtime_contract: ScorerRuntimeContract | None = None,
         allow_noncanonical_runtime_for_report_or_tests: bool = False,
@@ -141,10 +224,31 @@ class HttpScoringClient:
             allow_noncanonical_runtime_for_report_or_tests
         )
         self._runtime_contract: ScorerRuntimeContract | None = None
+        self._timeout_seconds = float(timeout_seconds)
+        self._dubbing_timeout_base_seconds = float(dubbing_timeout_base_seconds)
+        self._dubbing_timeout_per_line = float(dubbing_timeout_per_line)
+        self._dubbing_timeout_per_clip_second = float(dubbing_timeout_per_clip_second)
         self._client = httpx.Client(
             base_url=self._base_url,
             timeout=timeout_seconds,
             transport=transport,
+        )
+
+    def dubbing_timeout_seconds(self, scoring_bundle: Path) -> float:
+        """How long one /score call for a dubbing item may take: a fixed part plus a
+        number of seconds per script line and per second of clip, both read from the
+        item's own scoring bundle. A bundle that cannot be read gets the client's one
+        timeout: the worker refuses such an item at once."""
+        try:
+            clip, lines = bundle_item_size(scoring_bundle)
+        except (ValueError, OSError):
+            return self._timeout_seconds
+        return dubbing_scoring_timeout(
+            clip,
+            lines,
+            base_seconds=self._dubbing_timeout_base_seconds,
+            per_line=self._dubbing_timeout_per_line,
+            per_clip_second=self._dubbing_timeout_per_clip_second,
         )
 
     def scorer_identity(self) -> str:
@@ -164,6 +268,20 @@ class HttpScoringClient:
         contract = self._fetch_runtime_contract()
         self._runtime_contract = contract
         return contract.scorer_version
+
+    def dubbing_runtime(self) -> dict[str, Any]:
+        """The worker's dubbing measurement runtime from its GET /healthz: its digest
+        and what it is the digest of (the decoder among it). Raises
+        ``ScoringClientError`` when the worker does not state one."""
+        try:
+            response = self._client.get("/healthz")
+            response.raise_for_status()
+            stated = response.json().get("dubbing_runtime")
+        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            raise ScoringClientError(f"the scoring worker's health cannot be read: {exc}") from exc
+        if not isinstance(stated, dict):
+            raise ScoringClientError("the scoring worker states no dubbing measurement runtime")
+        return stated
 
     def _fetch_runtime_contract(self) -> ScorerRuntimeContract:
         contract = fetch_scorer_runtime_contract(
@@ -274,6 +392,11 @@ class HttpScoringClient:
         elif manifest.track == "interpolation":
             # The frame factor is fixed by the item commitment preimage.
             params = {"frame_factor": INTERPOLATION_FRAME_FACTOR}
+        elif manifest.track == "dubbing":
+            # Everything the score depends on comes from the anchored manifest: the
+            # item's language (bound by its commitment), the rule set and the
+            # measurement runtime the competition committed to.
+            params = dubbing_score_params(manifest.dubbing, int(item_row["item_index"]))
         else:
             params = {"vmaf_threshold": manifest.vmaf_threshold}
             if manifest.streaming_rules is not None:
@@ -296,8 +419,12 @@ class HttpScoringClient:
         # Fail closed BEFORE score work unless healthz provides a self-consistent
         # runtime preimage whose identity is exactly the anchored manifest pin.
         contract = self._contract_for(manifest.scoring_version)
+        post_kwargs: dict[str, float] = {}
+        if manifest.track == "dubbing":
+            # the only track whose call does not get the client's one timeout
+            post_kwargs["timeout"] = self.dubbing_timeout_seconds(reference_path)
         try:
-            response = self._client.post("/score", json=request.model_dump())
+            response = self._client.post("/score", json=request.model_dump(), **post_kwargs)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             error_code, error_field = _typed_rejection(exc.response)

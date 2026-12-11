@@ -140,11 +140,16 @@ class CompetitionRules:
 
 @dataclass(frozen=True, slots=True)
 class ContenderResult:
-    """A ranked contender; margin is always derived, never accepted as input."""
+    """A ranked contender; margin is always derived, never accepted as input.
+
+    ``listening_place`` is the place a listening round gave the contender (1 first),
+    only on a competition whose listeners decided its round; ``None`` everywhere else.
+    """
 
     hotkey: str
     uid: int
     score: float
+    listening_place: int | None = None
 
     def __post_init__(self) -> None:
         if not self.hotkey:
@@ -153,6 +158,26 @@ class ContenderResult:
             raise ValueError("contender uid must be a non-negative integer")
         if not math.isfinite(self.score) or not 0.0 <= self.score <= 1.0:
             raise ValueError("contender score must be finite and in [0, 1]")
+        if self.listening_place is not None and (
+            isinstance(self.listening_place, bool)
+            or not isinstance(self.listening_place, int)
+            or self.listening_place < 1
+        ):
+            raise ValueError("contender listening_place must be None or an integer >= 1")
+
+
+def result_order_key(contender: ContenderResult) -> tuple[bool, int, float, str, int]:
+    """The one order of every competition result: the contenders a listening round
+    placed come first, by their place; everybody else follows by ``(-score, hotkey,
+    uid)``. Without a place anywhere this is exactly the score order."""
+    placed = contender.listening_place
+    return (
+        placed is None,
+        0 if placed is None else placed,
+        -contender.score,
+        contender.hotkey,
+        contender.uid,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,21 +250,18 @@ class CompetitionResult:
             raise ValueError("competition contenders must have unique hotkeys")
         if len({c.uid for c in contenders}) != len(contenders):
             raise ValueError("competition contenders must have unique uids")
-        # Ranking is a derivation of independently recomputed scores, never caller
-        # insertion order. The same tie-break is used by competition evidence.
+        places = sorted(
+            c.listening_place for c in contenders if c.listening_place is not None
+        )
+        if places != list(range(1, len(places) + 1)):
+            raise ValueError("listening places must be 1, 2, 3 ... once each")
+        # Ranking is a derivation of independently recomputed scores (and, on a
+        # competition whose listeners decided its round, of their places), never
+        # caller insertion order. The same key is used by competition evidence.
         object.__setattr__(
             self,
             "contenders",
-            tuple(
-                sorted(
-                    contenders,
-                    key=lambda contender: (
-                        -contender.score,
-                        contender.hotkey,
-                        contender.uid,
-                    ),
-                )
-            ),
+            tuple(sorted(contenders, key=result_order_key)),
         )
 
     @property

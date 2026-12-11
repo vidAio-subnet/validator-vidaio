@@ -14,9 +14,11 @@ packet's own top-level score; the evidence path re-reads every packet and refuse
 any disagreement), with ``epoch_evidence._subject_run_seconds`` as the run time. It
 is NOT ``contenders.final_score``, which is the review score without speed.
 
-Rank follows the economic order ``(-score, hotkey)``. What only the published epoch
-result applies is said in the note: the close-block registration census and the
-duplicate-operator rule (same coldkey, IP, repository account, source tree or
+Rank follows the economic order ``(-score, hotkey)``. On a dubbing competition whose
+listeners decided its listening round, the finalists they placed come first, by their
+place, and carry ``listening_place`` (a key no other table has). What only the
+published epoch result applies is said in the note: the close-block registration census
+and the duplicate-operator rule (same coldkey, IP, repository account, source tree or
 output) can still remove an entry from the paid podium.
 """
 
@@ -31,6 +33,12 @@ from typing import Any, Sequence
 from vidaio.audit.store import ArtifactKind, AuditStore
 from vidaio.competition import repository as repo
 from vidaio.competition.economic_result import aggregate_subject_scores
+from vidaio.competition.listening_round import (
+    EVENT_LISTENING_PLAN_BUILT,
+    EVENT_LISTENING_VOTES_REGISTERED,
+    listening_block,
+    listening_event,
+)
 from vidaio.competition.epoch_evidence import (
     _effective_batch_timeout,
     _performance_rows,
@@ -77,6 +85,9 @@ class ResultsPlan:
     zero_codes: dict[tuple[int, int], str]
     #: packet digests of scorer gate failures whose reason must be read from the packet
     packets_to_read: list[str] = field(default_factory=list)
+    #: a listening round: (plan event, votes event or None, min_listeners); None for a
+    #: competition without one
+    listening: tuple[dict[str, Any], dict[str, Any] | None, int] | None = None
 
 
 def collect(conn: sqlite3.Connection, competition_id: str) -> ResultsPlan:
@@ -135,6 +146,15 @@ def collect(conn: sqlite3.Connection, competition_id: str) -> ResultsPlan:
         subjects=subjects,
         zero_codes=zero_codes,
     )
+    block = listening_block(manifest)
+    if block is not None:
+        plan_event = listening_event(conn, competition_id, EVENT_LISTENING_PLAN_BUILT)
+        if plan_event is not None:
+            plan.listening = (
+                plan_event,
+                listening_event(conn, competition_id, EVENT_LISTENING_VOTES_REGISTERED),
+                int(block.min_listeners),
+            )
     for subject in subjects:
         for row in subject.rows:
             key = (subject.record.contender_id, int(row["item_id"]))
@@ -160,8 +180,42 @@ def read_failure_codes(store: AuditStore, digests: Sequence[str]) -> dict[str, s
     return codes
 
 
-def assemble(plan: ResultsPlan, failure_codes: dict[str, str]) -> dict[str, Any]:
-    """The public table: ranked contender rows, the baseline line and the note."""
+def read_listening_places(store: AuditStore, plan: ResultsPlan) -> dict[str, int]:
+    """Blocking: hotkey -> place from a listening round's published plan and votes, by
+    the rule the result uses (``listening_places``), over every machine-accepted entry
+    of the table. Empty without a round, or when the round placed nobody."""
+    if plan.listening is None:
+        return {}
+    from vidaio.competition import listening as rounds
+
+    plan_event, votes_event, min_listeners = plan.listening
+
+    def fetch(event: dict[str, Any], name: str) -> bytes:
+        data = store.get_digest_limited(
+            ArtifactKind.MANIFEST, str(event[f"{name}_sha256"]), max_bytes=8 * 1024 * 1024
+        )
+        if len(data) != int(event[f"{name}_bytes"]):
+            raise ValueError(f"the published listening {name} is not the registered one")
+        return data
+
+    round_plan = rounds.load_plan(fetch(plan_event, "plan"))
+    votes = None if votes_event is None else rounds.load_votes(fetch(votes_event, "votes"))
+    present = {s.record.hotkey for s in plan.subjects if s.record.hotkey and not s.record.is_calibration}
+    _outcome, places = rounds.listening_places(
+        round_plan, votes, min_listeners=min_listeners, present=present
+    )
+    return places
+
+
+def assemble(
+    plan: ResultsPlan,
+    failure_codes: dict[str, str],
+    listening_places: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """The public table: ranked contender rows, the baseline line and the note.
+    ``listening_places`` (:func:`read_listening_places`) put a listening round's placed
+    finalists first; without places the table is exactly what it always was."""
+    places = listening_places or {}
     complete = [s for s in plan.subjects if s.complete]
     aggregates: dict[int, Any] = {}
     if complete:
@@ -230,6 +284,8 @@ def assemble(plan: ResultsPlan, failure_codes: dict[str, str]) -> dict[str, Any]
     contenders.sort(
         key=lambda s: (
             s.record.contender_id not in aggregates,
+            places.get(s.record.hotkey or "") is None,
+            places.get(s.record.hotkey or "", 0),
             -(aggregates[s.record.contender_id].score)
             if s.record.contender_id in aggregates
             else 0.0,
@@ -239,12 +295,14 @@ def assemble(plan: ResultsPlan, failure_codes: dict[str, str]) -> dict[str, Any]
     )
     rows = []
     for rank, subject in enumerate(contenders, start=1):
+        place = places.get(subject.record.hotkey or "")
         rows.append(
             {
                 "rank": rank if subject.record.contender_id in aggregates else None,
                 "hotkey": subject.record.hotkey,
                 "contender_id": subject.record.contender_id,
                 **line(subject),
+                **({} if place is None else {"listening_place": place}),
             }
         )
     baseline = next((s for s in plan.subjects if s.record.is_calibration), None)
@@ -260,6 +318,12 @@ def assemble(plan: ResultsPlan, failure_codes: dict[str, str]) -> dict[str, Any]
                 "fast_spf": rules.speed_fast_spf,
                 "slow_spf": rules.speed_slow_spf,
                 "inserted_frames": rules.speed_inserted_frames,
+                # dubbing: the unit is a second of clip (absent on every other track)
+                **(
+                    {}
+                    if rules.speed_clip_seconds is None
+                    else {"clip_seconds": rules.speed_clip_seconds}
+                ),
             }
         ),
         "results_note": RESULTS_NOTE,
@@ -272,4 +336,11 @@ def _finite(value: float | None) -> float | None:
     return float(value) if math.isfinite(value) else None
 
 
-__all__ = ["RESULTS_NOTE", "ResultsPlan", "assemble", "collect", "read_failure_codes"]
+__all__ = [
+    "RESULTS_NOTE",
+    "ResultsPlan",
+    "assemble",
+    "collect",
+    "read_failure_codes",
+    "read_listening_places",
+]

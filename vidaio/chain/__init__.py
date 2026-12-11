@@ -60,6 +60,7 @@ from vidaio.chain.bittensor_adapter import (
     quantize_u16,
 )
 from vidaio.chain.client import EmbeddedReportingChain, HttpChainAdapter
+from vidaio.chain.signing_guard import ChainView, ChainViewStale, NonceViewIncoherent
 from vidaio.chain.factory import (
     ChainConfig,
     make_chain_adapter,
@@ -78,6 +79,8 @@ __all__ = [
     "ChainCommitmentRecord",
     "ChainNeuron",
     "ChainStateUnavailable",
+    "ChainView",
+    "ChainViewStale",
     "CommitmentCapacity",
     "CommitmentCapacityReadable",
     "CommitmentRecordReadable",
@@ -90,6 +93,7 @@ __all__ = [
     "EmbeddedReportingChain",
     "HttpChainAdapter",
     "InMemoryChain",
+    "NonceViewIncoherent",
     "PendingWeightReveal",
     "ReadOnlyChainError",
     "SetWeightsResult",

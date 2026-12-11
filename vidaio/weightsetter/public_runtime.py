@@ -12,7 +12,14 @@ from urllib.parse import urlsplit
 
 from vidaio.audit import AuditConfig, CommitmentLedger, make_public_store, make_unsealed_writer_store
 from vidaio.audit.store import ArtifactKind
-from vidaio.chain.factory import ChainConfig, make_chain_adapter, make_read_only_chain_adapter
+from vidaio.chain.endpoint_auth import endpoint_auth_problems
+from vidaio.chain.factory import (
+    ChainConfig,
+    endpoint_health_report,
+    make_chain_adapter,
+    make_read_only_chain_adapter,
+    probe_fallback_endpoints,
+)
 from vidaio.core import CoreConfig, connect, section, setup_logging
 from vidaio.epoch import EPOCH_LOG_SCHEMA_VERSION
 from vidaio.services import run_service
@@ -36,6 +43,10 @@ def validate_configuration(raw: dict[str, Any]) -> dict[str, Any]:
     if not chain.endpoint or any(urlsplit(endpoint).scheme != "wss" or not urlsplit(endpoint).hostname
                                  for endpoint in [chain.endpoint, *chain.fallback_endpoints]):
         problems.append("explicit secure archive chain endpoints are required")
+    # Handshake credentials, when any are configured: every entry names a
+    # configured endpoint, and its secret is present, well formed and not part of
+    # a URL. A secret's value never appears in a problem.
+    problems.extend(endpoint_auth_problems(chain))
     if not chain.validator_hotkey.strip() or chain.validator_hotkey != config.validator_hotkey:
         problems.append("chain and weightsetter validator hotkeys must match")
     if not chain.anchor_hotkey.strip():
@@ -134,6 +145,9 @@ def live_preflight(raw: dict[str, Any]) -> dict[str, Any]:
         chain.refresh()
         if finalized < 7201 or chain.current_block() < finalized:
             raise RuntimeError("invalid or inconsistent finalized chain head")
+        # The head must be current (not merely readable) and, when the endpoint
+        # has a handshake credential, it must have been sent.
+        chain_endpoint = endpoint_health_report(chain)
         historical = list(chain.neurons_at(finalized - 7200))
         if not historical:
             raise RuntimeError("7200-block archive metagraph unavailable")
@@ -152,6 +166,9 @@ def live_preflight(raw: dict[str, Any]) -> dict[str, Any]:
         capacity = chain.commitment_capacity(85, chain_config.validator_hotkey)
         if capacity.remaining_space < capacity.required_space(128):
             raise RuntimeError("insufficient commitment publication capacity")
+        fallback_probes = probe_fallback_endpoints(
+            raw, lookback_blocks=7200, make_adapter=make_read_only_chain_adapter
+        )
         public_store = make_public_store(audit_config)
         provider = snapshot_provider(raw, chain, public_store)
         provider.miner_snapshots()
@@ -168,6 +185,7 @@ def live_preflight(raw: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError("public publication storage round trip failed")
         return {"status": "MAINNET_THIN_VALIDATOR_PREFLIGHT_PASS", "finalized_block": finalized,
                 "archive_probe_block": finalized - 7200, "uid": matches[0].uid,
+                "chain_endpoint": chain_endpoint, "fallback_endpoint_probes": fallback_probes,
                 "validator_hotkey": chain_config.validator_hotkey, "local_signature_verified": True,
                 "latest_closed_epoch": inputs.epoch_id, "close_block": inputs.close_block,
                 "auditor_cursor_floor": floor, "snapshot_digest": provider.resolved_snapshot_digest(),

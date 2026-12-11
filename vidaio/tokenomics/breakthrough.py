@@ -217,18 +217,36 @@ def result_kind(
 def podium_contenders(result: CompetitionResult) -> tuple[ContenderResult, ...]:
     """Ranked contenders that meet the competition's anchored podium conditions.
 
-    Both conditions are monotone in the score, so the qualifying set is always a prefix
-    of the score-ordered result: a non-qualifying contender can never sit above a
-    qualifying one, and an unfilled place is never handed to somebody below the bar.
+    The qualifying set is always a prefix of the result's order: a non-qualifying
+    contender never sits above a qualifying one, and an unfilled place is never handed
+    to somebody below the bar. On a score-ordered result that follows from both
+    conditions being monotone in the score. On a result a listening round placed, the
+    placed finalists come first whatever their scores, and each of them cleared the
+    absolute floor to be a finalist (the derivation refuses a placed contender that
+    does not qualify, and a listening round admits no relative margin); everybody after
+    them is in score order again. The prefix is checked here rather than assumed, so a
+    result that breaks it is refused instead of paying somebody past a gap.
     """
-    return tuple(
-        contender
+    baseline = decision_baseline(result)
+    verdicts = [
+        qualifies_for_podium(result.rules, baseline, contender.score)
         for contender in result.contenders
-        if qualifies_for_podium(result.rules, decision_baseline(result), contender.score)
-    )
+    ]
+    qualifying = sum(verdicts)
+    if not all(verdicts[:qualifying]):
+        raise ValueError(
+            "the contenders that qualify for a paid place are not a prefix of the "
+            "result's order"
+        )
+    return tuple(result.contenders[:qualifying])
 
 
 def winner(result: CompetitionResult) -> ContenderResult | None:
+    """The first contender of the result's order that qualifies for a paid place. On
+    a competition whose listeners decided its round that is the listening winner, and
+    whether its window is a CROWN or a PODIUM follows from ITS automatic score, as for
+    any winner: winning the round with a score under ``crown_min_score`` gives a podium
+    window, never a crown."""
     qualified = podium_contenders(result)
     return qualified[0] if qualified else None
 

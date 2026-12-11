@@ -26,6 +26,7 @@ from typing import Callable, Iterator, Mapping
 from vidaio.core.logging import get_logger, log_fields
 from vidaio.competition import repository as repo
 from vidaio.competition.config import CompetitionConfig
+from vidaio.competition.listening_round import completion_due
 from vidaio.competition.manifest import CompetitionManifest, validate_against_config
 from vidaio.competition.review import recalculate_ranks
 from vidaio.competition.states import TRANSITIONS, Phase
@@ -238,11 +239,11 @@ class LifecycleEngine:
         #. Completion is additionally gated on full audit linkage
         # (config.require_audit_linkage): every performance row — the baseline
         # calibration rows included — must carry its audit_bundle_digest.
+        # A dubbing competition with a listening round also waits for the round's
+        # deadline (listening_round.completion_due); for every other competition the
+        # due time is exactly max(end_time, human_review_deadline).
         for comp in repo.list_competitions_in(conn, [Phase.AWAITING_END_TIME]):
-            completion_due = comp.end_time
-            if comp.human_review_deadline is not None:
-                completion_due = max(completion_due, comp.human_review_deadline)
-            if now >= completion_due:
+            if now >= completion_due(conn, comp):
                 if self._complete(conn, comp, now):
                     applied.append((comp.competition_id, Phase.AWAITING_END_TIME, Phase.COMPLETED))
 

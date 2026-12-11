@@ -267,9 +267,10 @@ async def test_tree_inspection_problems(orchestrator_factory, tmp_path: Path):
     assert orch._precheck_entry(record, licenses_required=True) == (True, [], "")
 
 
-def test_licences_are_required_for_interpolation_and_upscaling() -> None:
+def test_licences_are_required_for_the_model_based_tracks() -> None:
     assert entries.licenses_required(SimpleNamespace(track="interpolation"))
     assert entries.licenses_required(SimpleNamespace(track="upscaling"))
+    assert entries.licenses_required(SimpleNamespace(track="dubbing"))
     assert not entries.licenses_required(SimpleNamespace(track="compression"))
     assert not entries.licenses_required(SimpleNamespace(track="removal"))
 

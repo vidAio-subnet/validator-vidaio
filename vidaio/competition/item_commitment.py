@@ -153,7 +153,7 @@ REMOVAL_ITEM_COMMITMENT_DOMAIN = "vidaio.competition.removal-item.v1"
 #: Tracks whose scorer reference differs from the miner input: the pristine
 #: reference is sealed during the competition and released at completion so a
 #: keyless auditor can recompute every packet.
-SEALED_REFERENCE_TRACKS = frozenset({"upscaling", "removal", "interpolation"})
+SEALED_REFERENCE_TRACKS = frozenset({"upscaling", "removal", "interpolation", "dubbing"})
 #: The served removal input carries the per-frame mask as this video stream
 #: (stream 0 = the frames to repair, stream 1 = the mask).  The index is part of the
 #: committed preimage so a scorer can never be pointed at another stream.
@@ -251,6 +251,72 @@ def interpolation_item_commitment(
             "frame_factor": frame_factor,
             "input_sha256": input_sha256,
             "item_index": item_index,
+            "reference_sha256": reference_sha256,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hashlib.sha256(preimage).hexdigest()
+
+
+DUBBING_ITEM_COMMITMENT_DOMAIN = "vidaio.competition.dubbing-item.v1"
+#: The canonical form of the two bundles a dubbing item travels as
+#: (vidaio/scoring/dubbing_item.py). Part of the committed preimage: a bundle is read
+#: under the version it was committed under, never another.
+DUBBING_BUNDLE_VERSION = 1
+_DUBBING_LANGUAGE = re.compile(r"[a-z]{2,3}(-[A-Za-z0-9]{2,8})*")
+
+
+def dubbing_item_commitment(
+    *,
+    competition_id: str,
+    item_index: int,
+    input_sha256: str,
+    reference_sha256: str,
+    language: str,
+    bundle_version: int = DUBBING_BUNDLE_VERSION,
+) -> str:
+    """Commitment to one hidden DUBBING item.
+
+    A dubbing item is several files. They travel as two canonical bundles, and a set of
+    files has exactly one bundle, so the two bundle digests cover every file:
+
+    * ``input_sha256``: the served bundle an entry receives (the script, the full mix,
+      the original dialogue as one stem or one per speaker, the picture when the item
+      has one);
+    * ``reference_sha256``: the scoring bundle the validator measures and mixes with
+      (the same script and dialogue, and the music-and-effects stem when the item has
+      one), sealed until the result.
+
+    The preimage also binds the language the item is dubbed into, which the manifest
+    lists in the clear per item, and the bundle form. The ordered list anchored in the
+    manifest proves afterwards that no item, file or language was swapped.
+    """
+    if not competition_id:
+        raise ValueError("competition_id must be non-empty")
+    if type(item_index) is not int or item_index < 0:
+        raise ValueError("item_index must be a non-negative integer")
+    for field, digest in (
+        ("input_sha256", input_sha256),
+        ("reference_sha256", reference_sha256),
+    ):
+        if _SHA256_HEX.fullmatch(digest) is None:
+            raise ValueError(f"{field} must be lowercase sha256 hex")
+    if input_sha256 == reference_sha256:
+        raise ValueError("dubbing served bundle and scoring bundle must be distinct")
+    if not isinstance(language, str) or _DUBBING_LANGUAGE.fullmatch(language) is None:
+        raise ValueError(f"dubbing language must be a language code, got {language!r}")
+    if bundle_version != DUBBING_BUNDLE_VERSION:
+        raise ValueError(f"dubbing bundle version must be {DUBBING_BUNDLE_VERSION}")
+    preimage = json.dumps(
+        {
+            "bundle_version": bundle_version,
+            "competition_id": competition_id,
+            "domain": DUBBING_ITEM_COMMITMENT_DOMAIN,
+            "input_sha256": input_sha256,
+            "item_index": item_index,
+            "language": language,
             "reference_sha256": reference_sha256,
         },
         sort_keys=True,

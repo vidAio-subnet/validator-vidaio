@@ -60,3 +60,20 @@ class CompetitionConfig(BaseModel):
     sandbox_batch_timeout_seconds_max: int = Field(default=14400, ge=60)
     #: Floor on the enrollment alpha-stake gate (0 disables the floor).
     minimum_alpha_stake_min: float = Field(default=0.0, ge=0)
+
+    #: Whether a competition on the dubbing track may be created at all. Off until the
+    #: listening round's paid path has been reviewed independently and the real
+    #: measurement tool has run on the code that will score.
+    dubbing_enabled: bool = False
+
+    #: A dubbing listening round that draws its items is refused unless its draw's
+    #: instant (``end_time`` less ``window_hours``) is at least this many hours after
+    #: ``finalization_time``: the time the entries' images are built and every entry is
+    #: scored in, so that the draw is unknown until the automatic scores are fixed.
+    #: 0 disables the check. The default, 48 h: the measurement takes 15 to 19 s per
+    #: script line on the faster of the two machines measured and 32 to 34 s on the
+    #: slower (docs/DUBBING_TRACK.md, "Time follows the lines"), one item at a time per
+    #: worker, so 74 clips of about 20 lines are about 7 h per entry on the faster
+    #: machine and 14 h on the slower: 48 h is about six entries on one fast worker.
+    #: Raise it to the expected scoring time of the field and the workers at hand.
+    listening_draw_min_scoring_hours: float = Field(default=48.0, ge=0, allow_inf_nan=False)

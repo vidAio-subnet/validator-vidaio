@@ -24,6 +24,7 @@ TRACK_COMPRESSION = "compression"
 TRACK_UPSCALING = "upscaling"
 TRACK_REMOVAL = "removal"
 TRACK_INTERPOLATION = "interpolation"
+TRACK_DUBBING = "dubbing"
 
 #: Tolerance for weight-sum checks — weights that must partition 1.0 may carry float
 #: representation error (0.3 + 0.3 + 0.4 == 0.9999999999999999), nothing more.

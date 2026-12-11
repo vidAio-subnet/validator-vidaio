@@ -23,7 +23,11 @@ from vidaio.chain.anchor_writer import (
     AnchorWriterPendingError, anchor_writer_lock, mark_anchor_writer_pending,
     read_anchor_writer_pending,
 )
-from vidaio.chain.bittensor_adapter import AuthorityAnchorExpiredAbsent
+from vidaio.chain.bittensor_adapter import (
+    AuthorityAnchorExpiredAbsent,
+    AuthorityAnchorRejected,
+)
+from vidaio.chain.signing_guard import ChainViewStale
 from vidaio.services.commitment_capacity import CommitmentCapacityError
 
 from test_index import _finalized  # reuse the minimal valid FinalizedEpoch builder
@@ -433,6 +437,112 @@ async def test_fence_publication_failure_never_dispatches_unprotected_transactio
                            writer_lock_path=tmp_path / "anchor.lock")
     assert index.get_anchor_submission(fin.epoch_id).outcome is None
     assert chain.submits == 0
+
+
+async def test_node_rejection_at_send_is_loud_counted_and_never_sent_again(
+    index: EpochIndex, tmp_path: Path, caplog,
+) -> None:
+    # The node answers the one send with "Transaction is outdated". Before, that
+    # answer was read as a missing acknowledgement and logged as "uncertain". It is
+    # now an error with the node's code and reason, and a counter. What does NOT
+    # change: the signed hash is never sent again, and only confirmation may run.
+    fin = _finalized(117)
+    index.record_finalized(fin, finalized_at=NOW.isoformat())
+    lock_path = tmp_path / "anchor.lock"
+    chain = SplitAuthorityChain(
+        fin.log_digest,
+        [TimeoutError("searched 60 finalized blocks"), TimeoutError("still pending")],
+    )
+    txid = chain.submission["extrinsic_hash"]
+    chain.send_error = AuthorityAnchorRejected(
+        txid, 1010, "Invalid Transaction: Transaction is outdated"
+    )
+    rejected = []
+    with caplog.at_level("WARNING", logger="authority-finalizer"):
+        for _ in range(2):  # the tick that sent, then a later tick
+            with pytest.raises(AnchorSubmissionHold):
+                await anchor_epoch(
+                    fin, chain=chain, index=index, netuid=85, now=NOW,
+                    writer_lock_path=lock_path, on_rejected=lambda: rejected.append(True),
+                )
+    assert chain.prepares == 1 and chain.submits == 1  # one signature, one send
+    assert chain.confirmed_hashes == [txid, txid]
+    assert rejected == [True]
+    assert index.get_anchor_submission(fin.epoch_id).outcome is None
+    assert read_anchor_writer_pending(lock_path)["extrinsic_hash"] == txid
+    [record] = [r for r in caplog.records if "rejected by the node" in r.getMessage()]
+    assert record.levelname == "ERROR"
+    assert record.fields["code"] == 1010
+    assert record.fields["kind"] == "stale_nonce"
+    assert record.fields["reason"] == "Invalid Transaction: Transaction is outdated"
+    assert record.fields["extrinsic_hash"] == txid
+    assert not [r for r in caplog.records if "dispatch uncertain" in r.getMessage()]
+
+
+async def test_lost_acknowledgement_is_still_only_uncertain(
+    index: EpochIndex, tmp_path: Path, caplog,
+) -> None:
+    fin = _finalized(118)
+    index.record_finalized(fin, finalized_at=NOW.isoformat())
+    chain = SplitAuthorityChain(fin.log_digest)
+    chain.send_error = TimeoutError("submission acknowledgement lost")
+    rejected = []
+    with caplog.at_level("WARNING", logger="authority-finalizer"):
+        result = await anchor_epoch(
+            fin, chain=chain, index=index, netuid=85, now=NOW,
+            writer_lock_path=tmp_path / "anchor.lock",
+            on_rejected=lambda: rejected.append(True),
+        )
+    assert result.txid == chain.submission["extrinsic_hash"] and chain.submits == 1
+    assert rejected == []
+    assert [r.levelname for r in caplog.records if "dispatch uncertain" in r.getMessage()] == ["WARNING"]
+
+
+async def test_stale_chain_view_at_prepare_leaves_no_evidence_fence_or_send(
+    index: EpochIndex, tmp_path: Path,
+) -> None:
+    # The signer refuses before a hash exists. Nothing durable may be left behind:
+    # a pending row or a writer fence for an extrinsic that was never signed would
+    # hold the authority and every other commitment writer until an operator acts.
+    fin = _finalized(116)
+    index.record_finalized(fin, finalized_at=NOW.isoformat())
+    lock_path = tmp_path / "anchor.lock"
+    phases = []
+
+    class StaleViewChain(SplitAuthorityChain):
+        stale = True
+
+        async def prepare_authority_anchor(self, payload):
+            if self.stale:
+                self.prepares += 1
+                raise ChainViewStale(
+                    "best_head_stale", "best head 9012345 is 312.4s old (limit 60s)"
+                )
+            return await super().prepare_authority_anchor(payload)
+
+    chain = StaleViewChain(fin.log_digest)
+    for _ in range(2):  # every tick refuses again; nothing accumulates
+        with pytest.raises(ChainViewStale, match="312.4s old"):
+            await anchor_epoch(
+                fin, chain=chain, index=index, netuid=85, now=NOW,
+                writer_lock_path=lock_path, on_phase=phases.append,
+            )
+    assert index.get_anchor_submission(fin.epoch_id) is None
+    assert index.pending_anchor_submissions() == []
+    assert read_anchor_writer_pending(lock_path) is None
+    assert chain.submits == 0 and chain.confirmed_hashes == []
+    assert not index.get(fin.epoch_id).anchored
+    assert "anchor_submit" not in phases and "anchor_confirm" not in phases
+    async with anchor_writer_lock(lock_path, timeout_seconds=1):
+        pass  # other commitment writers are not held
+
+    # Once the view is current the same epoch anchors with one fresh signature.
+    chain.stale = False
+    result = await anchor_epoch(
+        fin, chain=chain, index=index, netuid=85, now=NOW, writer_lock_path=lock_path,
+    )
+    assert result.txid == chain.submission["extrinsic_hash"]
+    assert chain.prepares == 3 and chain.submits == 1
 
 
 async def test_fresh_prepared_head_refuses_late_dispatch_despite_stale_tick_head(

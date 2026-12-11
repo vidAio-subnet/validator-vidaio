@@ -18,6 +18,35 @@ _context: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
     "vidaio_log_context", default={}
 )
 
+REDACTED = "[redacted]"
+
+#: Secret VALUES (never names) that must not appear in any formatted line, each
+#: with its JSON-escaped spelling. See `register_secret`.
+_secrets: dict[str, str] = {}
+
+
+def register_secret(value: str) -> None:
+    """Scrub this exact value from every line `JsonFormatter` writes from now on.
+
+    A last line of defence, not a licence to log secrets: callers still must not
+    pass one as a message or a field. It exists for values that third-party code
+    may print (a library that logs request headers, an exception that quotes its
+    arguments). Empty and very short values are ignored: scrubbing them would
+    damage ordinary text.
+    """
+    if isinstance(value, str) and len(value) >= 6:
+        _secrets[value] = json.dumps(value)[1:-1]
+
+
+def scrub_secrets(text: str) -> str:
+    """`text` with every registered secret replaced by a fixed marker."""
+    for raw, escaped in list(_secrets.items()):
+        if raw in text:
+            text = text.replace(raw, REDACTED)
+        if escaped != raw and escaped in text:
+            text = text.replace(escaped, REDACTED)
+    return text
+
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
@@ -33,7 +62,8 @@ class JsonFormatter(logging.Formatter):
             payload.update(fields)
         if record.exc_info:
             payload["exc"] = self.formatException(record.exc_info)
-        return json.dumps(payload, default=str)
+        line = json.dumps(payload, default=str)
+        return scrub_secrets(line) if _secrets else line
 
 
 def setup_logging(level: str = "INFO") -> None:

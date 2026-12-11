@@ -33,6 +33,15 @@ is the default ONLY in test/dev/local overlays.
   reconciliation, one-socket/reconnect discipline — is FULLY unit-tested
   against a fake transport and imports no bittensor; only the `_RealSubtensorTransport`
   seam touches the SDK, and must be validated on testnet rather than inferred from unit tests.
+- **`signing_guard.py`** — [DONE] the check every signature passes first: both
+  heads read at pinned hashes and dated by their own `Timestamp.Now`, the
+  account nonce read from state at those hashes, and a refusal
+  (`ChainViewStale`) when the view is old or does not add up. No SDK import;
+  unit-tested against scripted nodes.
+- **`endpoint_auth.py`** — [DONE] a chain endpoint's key sent as a websocket
+  handshake header read from a secret, never as part of the URL. Holds names
+  only (header, env var or file); refuses to connect when the pinned library
+  cannot be made to send the header.
 - **`factory.py`** — [DONE] `ChainConfig` (the `chain:` config section) and
   `make_chain_adapter(raw_config)` plus the wallet-free
   `make_read_only_chain_adapter(raw_config)` used for public registration reads;
@@ -195,6 +204,144 @@ than idling without submitting (risk 13). The load-bearing behaviours:
   counter; a clean read does not (only a submit proves the write path healthy);
   a condemned socket (fired timeout) reconnects before the next call.
   `refresh()` NEVER raises — a transient RPC failure keeps the cached snapshot.
+- **Nothing is signed from a stale view (`signing_guard.py`).** A signed
+  extrinsic takes its nonce and the block its mortal era is counted from out of
+  whatever node answers. Behind a load balancer that can be a node hours behind:
+  the nonce is then too low and the extrinsic is dropped without a word, or the
+  era is already over. Every writable socket therefore replaces two methods on
+  its substrate object, the signer and the nonce reader (all three writers,
+  weights, commitments and authority anchors, sign through the first; the SDK
+  calls the second itself for weight commits). Before signing, the guard reads
+  the best and the finalized head, then their block numbers, their
+  `Timestamp.Now` and the account's `System.Account` nonce AT those two hashes,
+  plus the node's `account_nextIndex`. It refuses when the best head is older
+  than `max_best_head_age_seconds` (60) or the finalized head older than
+  `max_finalized_head_age_seconds` (150), when a head is dated more than 30 s
+  ahead of the host clock, when finalized is above best, when the state nonce
+  went down between finalized and best, or when the pool index is more than 8
+  above state. The nonce used is the larger of the state nonce at the best head
+  and the pool index (a pool index below state is logged at ERROR and ignored),
+  and the era is counted from the finalized block the view verified. A read that
+  fails because another backend does not know the pinned hash is a refusal too.
+  A refusal signs nothing and sends nothing, so it is never an ambiguous
+  attempt: `set_weights` returns `success=False` with a message that starts
+  `stale_chain_view:`, commitments and authority anchors raise `ChainViewStale`
+  (an `OSError`, so retry envelopes treat it as "later"), and the socket is
+  replaced before the next call (at most once a minute per socket). The same
+  holds for a write that fails before it signs anything: the guard counts its
+  signatures, and an SDK write during which the count did not move, or a signer
+  that raised instead of returning an extrinsic, is raised as `NothingSigned`
+  (a `ChainViewStale`) rather than as a lost response; `set_weights` reports it
+  under its own prefix, `no_write_before_signing:`. Only a failure after a
+  signature leaves the outcome unknown. `chain_view()` / `require_fresh_chain_view()`
+  expose the same dated heads (no nonce) so a service can hold BEFORE it
+  composes or finalizes anything; services feature-detect them.
+  An endpoint may route every call to a different node, and healthy nodes
+  disagree for a block or two. So before anything is refused, a read pinned to a
+  hash is asked again when a node cannot answer it (3 tries), a head older than
+  its limit is asked for again (3 tries, the highest kept), and a view that still
+  does not hold together is read again from a fresh head (3 views, none started
+  after 10 s; a timed-out read is never repeated, and the library's own
+  exception for a read that got no answer counts as a timeout). The view checked
+  for the SDK's nonce read is reused by the signature that follows it within 5 s,
+  so a weight commit costs one view and signs the nonce that view chose; a caller
+  nonce the pool shows as taken is replaced by the next free one. Immediately
+  before the signer runs, both head ages are checked once more against the clock
+  as it then is (also for a reused view), so a view that aged past its limit
+  while the nonce was being read is not signed from. For a mortal era the library
+  must resolve the view's finalized height to the view's finalized hash, or the
+  signature is refused (`era_block_mismatch`): the era is counted by the library
+  from its own number-to-hash memory. A refusal caused by a pinned read no node
+  could answer does not replace the socket (a new socket reaches the same
+  nodes), unless it happens three times in a row with a fallback endpoint
+  configured. `require_fresh_anchor_view()` runs the same check on the socket
+  that signs commitments, which is not the read socket.
+  Cost: nine reads per signature in the ordinary case, 147 at the very worst
+  (every head stale three times, every pinned read failing twice, three views).
+  A wrong host clock or a finality stall holds all signing; both are loud, and a
+  stale-head message names the host clock as a possible cause.
+- **The node's answer to a submit is read.** For an authority anchor (one raw
+  `author_submitExtrinsic`, never resent) an error object in the answer used to
+  be read as "no acknowledgement" and the hash stayed pending, silently, until
+  its whole era had been searched. Code 1013 (already imported) is an
+  acknowledgement; any other error raises `AuthorityAnchorRejected` with the
+  node's code and a bounded reason, and is logged at ERROR and counted. It is
+  still never sent again. On the SDK paths a pool rejection for a stale nonce, a
+  bad proof, an ancient birth block or a too-low priority stays a definite
+  rejection, but the socket is replaced and the message is prefixed
+  `pool_rejection:` so the weight-setter retries soon: those answers depend on
+  which node judged the extrinsic. While the SDK writes, the library's own
+  retry count is set to one: it otherwise re-sends the signed bytes on a silent
+  socket. That is one send per socket, not one send: with fallback endpoints
+  the library's failover wrapper can still submit the same bytes again on the
+  next endpoint, and a gateway in front of the node can replay them too. Only
+  the authority anchor's own submit is really sent once. So the answers a
+  second copy gets are never taken at their word. The node's real answers, from
+  a local chain: 1010 "Transaction is outdated" (nonce already used), 1010
+  "Transaction has a bad signature" (also for an era that is over), 1010
+  "Transaction has an ancient birth block", 1013 "Transaction Already Imported"
+  (the same bytes are in the pool) and 1012 "Transaction is temporarily banned".
+  1012 is given both to a second extrinsic for a nonce already in the pool and to
+  a re-send of one already in a block, so it is never a rejection by itself. On
+  the anchor path it leaves the hash pending for confirmation. On the SDK weights
+  path a 1012 answer, and equally a 1010 "outdated" answer, is settled by the
+  signed hash: the transport waits (up to 60 s) for finalized state to pass the
+  signed nonce and looks for the hash in every finalized block after the
+  FINALIZED block of the view it was signed from (not after that view's best
+  head, which can sit on a fork that loses; at most 64 blocks, else undecided).
+  Found and executed means landed. Found with a failed execution is its own
+  outcome: the nonce is spent and nothing was written. Absent with the nonce
+  passed means another extrinsic took the nonce, a definite no-write
+  (`pool_rejection: nonce_taken` after 1012, `pool_rejection: stale_nonce` after
+  1010) that is retried soon. Undecided stays unknown and the chain is read
+  back. Two things are deliberately not built: the commitment path
+  (`set_commitment`) does not settle 1012 or 1010 by hash (its callers wait for
+  a receipt, and an orchestrator claim stays open until an operator releases
+  it), and an authority anchor the node rejected at send is never prepared
+  again inside its window (the hash can only expire; the epoch then needs the
+  operator acknowledgement).
+- **A stale primary fails over, and comes back.** The SDK only moves to a
+  fallback endpoint when a connection fails, so a primary that answers but is
+  far behind never fails over inside the library. A stale-view refusal therefore
+  points the next socket at the next configured endpoint: from
+  `require_fresh_chain_view()` (which asks each fallback once before it gives
+  up), from the signing-lane check `require_fresh_anchor_view()`, from a refused
+  `set_weights`, a refused `anchor_commitment` and a refused anchor prepare. A
+  lane whose socket is behind a choice the other lane already made follows it
+  instead of moving it again. Sockets are replaced at most once a minute on a
+  refused check or write; a refused anchor prepare replaces its socket at once
+  three times in a row, then once a minute until a prepare succeeds. A signer
+  that failed by itself (`NothingSigned`) gets a new socket on the same
+  endpoint. Thirty minutes after the choice left the primary it returns to it,
+  at the next freshness check (never right before a signature); if the primary
+  is still behind, that check moves on again at once. Every (re)connect logs
+  `subtensor socket connected` with the lane, the endpoint's origin
+  (`scheme://host:port`, never a path, query or user part) and its index in the
+  configured list; `endpoint_status()` gives the same per lane for gauges.
+- **A local credential mistake refuses at once.** Every configured secret is read
+  and validated before the first dial, and a credential error is never retried;
+  the connect back-off is for the network, and its warnings carry the reason.
+- **A weight proof says where it was read.** `SubmittedWeights` carries
+  `finalized_block` and `finalized_time` (that block's own timestamp, read at
+  the same hash). The weight-setter needs both before it may conclude that a
+  commit-reveal write was lost (`weightsetter.reveal_expiry_blocks`); an
+  undated proof proves less, never more.
+- **A key for the endpoint travels in a handshake header (`endpoint_auth.py`).**
+  `chain.endpoint_auth` maps an endpoint URL to a header name and to WHERE the
+  secret lives (`secret_env` or `secret_file`). The URL stays credential-free.
+  The secret is read at every handshake, so a rotated file takes effect on the
+  next reconnect. Endpoints are matched on scheme, host and port, so a fallback
+  gets its own secret or none, and only `wss://` (or `ws://` to a loopback host)
+  may receive one. The pinned SDK has no option for handshake headers: the hook
+  wraps the module-level `connect` its sync substrate calls, after checking that
+  the library still has that shape. If it does not, or if a socket comes up
+  without the header it was owed, the process refuses to connect; the release
+  dependency check fails the image build on the same test. The secret is never
+  written to a log, an error or a repr: errors name the env var or file, the
+  websocket client's DEBUG record of request headers goes through a logger
+  whose filter redacts the value, and `vidaio.core.logging` scrubs the value
+  from every formatted line. Health and preflight report two booleans, "header
+  configured" and "header sent".
 
 ### The factory and `chain.mode`
 
@@ -326,8 +473,12 @@ Section: `chain` (schema `factory.py::ChainConfig`,
 | `anchor_writer_lock_timeout_seconds` | `30` | Bounded wait for the one-slot writer lane; `(0, 60]`. Contention fails closed for retry/HOLD. |
 | `network` | `finney` | (bittensor) Named network (`finney` prod / `test` testnet / `archive`); an explicit `endpoint` beats it |
 | `netuid` | `85` | (bittensor) The subnet this validator writes weights on (VidAIO) |
-| `endpoint` | `""` (model), `wss://archive.chain.opentensor.ai:443` (mainnet release config) | (bittensor) Explicit public `wss://` endpoint; overrides `network`. The testnet template requires operator-supplied `VIDAIO_TESTNET_CHAIN_ENDPOINT` with no default and shows `wss://test.finney.opentensor.ai:443` only as an example. Production refuses the empty model default and live preflight proves historical retention rather than trusting an endpoint label. |
-| `fallback_endpoints` | `[]` | (bittensor) Ordered additional public archive RPCs. Empty for initial launch; a later second endpoint is tried in operator preference order and must pass the same deep-history probe. |
+| `endpoint` | `""` (model), `wss://archive.chain.opentensor.ai:443` (mainnet release config) | (bittensor) Explicit public `wss://` endpoint; overrides `network`. The URL is credential-free: no userinfo, no query, and no key in the path. An endpoint that needs a key gets it through `endpoint_auth` below. The testnet template requires operator-supplied `VIDAIO_TESTNET_CHAIN_ENDPOINT` with no default and shows `wss://test.finney.opentensor.ai:443` only as an example. Production refuses the empty model default and live preflight proves historical retention and a current head rather than trusting an endpoint label. |
+| `fallback_endpoints` | `[]` | (bittensor) Ordered additional public archive RPCs. Empty for initial launch; a later second endpoint is tried in operator preference order and must pass the same deep-history probe. Live preflight opens each one by itself and checks its head age, its handshake header when one is configured, and the same deep-history read. |
+| `endpoint_auth` | `{}` | (bittensor) Handshake credentials, keyed by the exact URL of `endpoint` or of a fallback: `{"<url>": {"header": "x-api-key", "secret_file": "/run/secrets/chain_rpc_key"}}`. Each entry has `header` (default `x-api-key`; letters, hyphens, underscores), an optional `scheme` (a short word such as `Bearer`, with header `authorization`) and exactly one of `secret_env` / `secret_file`. Names and paths only, never the value; `secret_env` is an env var name in capitals, digits and underscores and may not start with `VIDAIO__`. A validation error never repeats what was typed, so a key put in the wrong field is refused without being printed. Empty sends no header anywhere. |
+| `auth_required_hosts` | `[]` | (bittensor) Host names (exact, or `*.example.org`) whose endpoints must have an `endpoint_auth` entry; preflight refuses a configuration that would dial one without a credential. |
+| `max_best_head_age_seconds` | `60` | (bittensor) Nothing is signed when the best head's own timestamp is older than this; 24 to 240. |
+| `max_finalized_head_age_seconds` | `150` | (bittensor) The same limit for the finalized head; not below the best-head limit. |
 | `wallet_name` / `wallet_hotkey` / `wallet_path` | `""` | (bittensor) On-disk btcli wallet; takes precedence over the seed env when both exist |
 | `hotkey_seed_env` | `VIDAIO_HOTKEY_SEED` | (bittensor) NAME of the env var holding the hotkey seed/mnemonic (never the value); the pod crashes at startup if absent |
 | `version_key` | `15` | (bittensor) Explicit fleet fence synchronized with epoch-log schema v15; report/test may opt into 0 |
@@ -340,6 +491,8 @@ Section: `chain` (schema `factory.py::ChainConfig`,
 
 ```sh
 python -m pytest tests/chain/test_bittensor_adapter.py    # the real adapter vs a fake transport
+python -m pytest tests/chain/test_signing_guard.py        # stale and incoherent views, two backends
+python -m pytest tests/chain/test_endpoint_auth.py        # handshake header, seam check, redaction
 python -m pytest tests/chain/test_config_default_flip.py  # the report/bittensor default flip
 python -m pytest tests/chainsim/test_adapter.py           # HttpChainAdapter vs a live sim app
 python -m pytest tests/chainsim/test_embedded_chain.py    # EmbeddedReportingChain journal
@@ -366,6 +519,18 @@ python -m pytest tests/validator/test_chain_state.py      # consumer-side gating
   lazily, so report/test paths never load it. Keep `bittensor` co-pinned with
   `async-substrate-interface`, and NEVER timeout-bound the `set_weights`
   inclusion/finalization wait (the subscription-leak class of bug).
+- A signer refusal (`ChainViewStale`) must never become an ambiguous attempt.
+  It is an `OSError` only so retry envelopes treat it as "later"; every caller
+  that maps `OSError` to "the write may have landed" has to catch it first.
+- When the SDK pins move, re-read the two seams before anything else:
+  `SubstrateInterface.create_signed_extrinsic` / `get_account_next_index`
+  (`signing_seam_problems`) and the module-level `connect` in the sync
+  substrate (`connect_seam_problems`). The release dependency check runs both.
+- Never put a handshake secret's value in configuration, a URL, a log field or
+  an exception message. Configuration names where it lives, and what is typed
+  into `secret_env` / `secret_file` is not repeated either (a key put there by
+  mistake can pass for a name or a path): messages and reprs name the entry by
+  its position in `chain.endpoint_auth` and the field.
 
 ## Status & gaps
 
@@ -388,3 +553,11 @@ python -m pytest tests/validator/test_chain_state.py      # consumer-side gating
   axon. Unspecified `0.0.0.0`/`::` values are exempt from IP dedup; specified duplicates
   remain grouped. The Commitments-pallet anchor and archive retention/availability are
   still unproven live and must be exercised on testnet.
+- [DONE in unit tests, needs a live chain] The signing-view guard and the
+  handshake-header hook. Both rest on facts read from the pinned library
+  sources (bittensor 10.5.0, async-substrate-interface 2.2.1, websockets
+  17.0.1) and checked at startup and at image build; neither has yet signed or
+  connected against a real node. Still to observe live: a real handshake with a
+  header against a keyed endpoint, a refusal and reconnect on a lagging backend,
+  and the node's exact reason texts for a bad proof and an ancient birth block
+  (the classification matches "bad signature" / "bad proof" and "ancient birth").

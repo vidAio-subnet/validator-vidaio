@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator, model_serializer, model_
 
 from vidaio.scoring.compression import CompressionBreakdown
 from vidaio.scoring.config import ScoringConfig
+from vidaio.scoring.dubbing_formula import DubbingBreakdown
 from vidaio.scoring.gates import GateSkip, ValidityViolation
 from vidaio.scoring.upscaling import UpscalingBreakdown
 from vidaio.scoring.interpolation_formula import InterpolationBreakdown
@@ -33,6 +34,7 @@ Breakdown = Annotated[
         UpscalingFaithfulBreakdown,
         StreamingBreakdown,
         UpscalingGenerativeBreakdown,
+        DubbingBreakdown,
     ],
     Field(discriminator="kind"),
 ]
@@ -239,6 +241,7 @@ def compose_item_score(
         | UpscalingFaithfulBreakdown
         | StreamingBreakdown
         | UpscalingGenerativeBreakdown
+        | DubbingBreakdown
         | None
     ),
     config: ScoringConfig,

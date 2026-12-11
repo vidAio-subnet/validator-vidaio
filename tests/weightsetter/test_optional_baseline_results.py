@@ -59,3 +59,28 @@ def test_migration_keeps_rows_and_accepts_a_result_without_baseline(tmp_path: Pa
     assert latest is not None and latest.baseline_version is None
     window = crown_store.load_reward_window(conn)
     assert window.kind is EmissionState.CROWN and window.baseline_version is None
+
+
+def test_a_listening_place_is_kept_and_a_result_without_one_keeps_its_bytes(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "ws.db")
+    crown_store.migrate(conn)
+    config = TokenomicsConfig(competition_emissions_enabled=True)
+    plain = _result(1, baseline=False)
+    # every result without a listening round is stored exactly as before
+    assert crown_store._contenders_json(plain) == '[{"hotkey":"hk","score":0.8,"uid":7}]'
+    placed = CompetitionResult(
+        competition_id="comp-dub", track="dubbing", cycle=2, applied_at=AT,
+        contenders=(
+            ContenderResult(hotkey="hk-a", uid=7, score=0.9),
+            ContenderResult(hotkey="hk-b", uid=8, score=0.6, listening_place=1),
+        ),
+        baseline_score=None, baseline_version=None, baseline_artifact_digest=None,
+        rules=CompetitionRules(crown_margin=0.05, crown_min_score=0.7, podium_min_score=0.3),
+    )  # fmt: skip
+    assert crown_store.ingest_competition_result(conn, placed, config)
+    latest = crown_store.latest_result(conn)
+    # (the read model keeps no rules: that is as before)
+    assert latest.contenders == placed.contenders and [c.hotkey for c in latest.contenders] == ["hk-b", "hk-a"]
+    # the listeners' winner scored under the crown bar: a podium window, led by it
+    window = crown_store.load_reward_window(conn)
+    assert window.kind is EmissionState.PODIUM and window.podium_hotkeys[0] == "hk-b"

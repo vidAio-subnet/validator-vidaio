@@ -168,6 +168,7 @@ from vidaio.audit import (
 from vidaio.audit.store import backend_key
 from vidaio.audit.canonical import canonical_json_bytes
 from vidaio.chain.adapter import ChainAdapter
+from vidaio.chain.signing_guard import ChainViewStale
 from vidaio.chain.anchor_receipt import (
     AnchorReceiptVerificationError,
     wait_for_finalized_commitment_receipt,
@@ -189,6 +190,7 @@ from vidaio.competition.item_commitment import (
     REMOVAL_MASK_STREAM_INDEX,
     SEALED_REFERENCE_TRACKS,
 )
+from vidaio.competition.listening_round import completion_due, listening_block
 from vidaio.competition.interfaces import (
     BUILD_IDENTITY_SCHEME,
     BatchOutput,
@@ -198,6 +200,7 @@ from vidaio.competition.interfaces import (
     logical_build_identity,
 )
 from vidaio.competition.orchestrator import entries
+from vidaio.competition.orchestrator import listening_stage
 from vidaio.competition.orchestrator import persistence as pers
 from vidaio.competition.orchestrator.results import ResultNotReady
 from vidaio.competition.orchestrator.config import OrchestratorConfig
@@ -450,6 +453,13 @@ class Orchestrator(BaseService):
             "vidaio_orchestrator_stage_seconds",
             "Wall seconds spent on one phase's work within a step",
             ["phase"],
+            registry=reg,
+        )
+        self.m_listening_plans = Counter(
+            "vidaio_orchestrator_listening_plans_total",
+            "Listening plans recorded, by draw: none (every item heard), drawn, or "
+            "scoring_closed_after_draw (the draw was known while the last scores were made)",
+            ["draw"],
             registry=reg,
         )
         self.m_entry_checks = Counter(
@@ -784,9 +794,12 @@ class Orchestrator(BaseService):
             Phase.BUILDING: self._stage_building,
             Phase.EVALUATING: self._stage_evaluating,
             Phase.SCORING: self._stage_scoring,
+            # a dubbing competition's listening round builds its plan here; for every
+            # other competition the stage returns at once
+            Phase.AWAITING_END_TIME: self._stage_awaiting,
         }.get(comp.status)
         if handler is None:
-            return  # AWAITING_END_TIME: nothing between ticks
+            return
         if comp.status is not Phase.ENROLLING and self._entry_check_running():
             # A pre-deadline check started just before the phase changed is still
             # running: nothing after ENROLLING overlaps it. Retry next tick.
@@ -801,6 +814,148 @@ class Orchestrator(BaseService):
         finally:
             self.m_stage_seconds.labels(phase=comp.status.value).observe(
                 time.monotonic() - stage_started
+            )
+
+    async def _stage_awaiting(self, competition_id: str, now: datetime) -> None:
+        """AWAITING_END_TIME: build a listening round's plan once it is due (only a
+        competition whose manifest carries ``dubbing.listening`` has one). A failure of
+        this machine is logged and retried at the next tick; a round without a plan by
+        its deadline places nobody, and the automatic order stands."""
+        manifest = repo.get_manifest(self.conn, competition_id)
+        if listening_block(manifest) is None:
+            return
+        from vidaio.competition.listening_round import (
+            EVENT_LISTENING_LISTENERS,
+            EVENT_LISTENING_PLAN_BUILT,
+            draw_at,
+            listening_deadline,
+            listening_event,
+        )
+        from vidaio.scoring_worker.dubbing_pipeline import FfmpegAudioDecoder
+
+        deadline = listening_deadline(self.conn, competition_id, manifest)
+        if (
+            listening_event(self.conn, competition_id, EVENT_LISTENING_PLAN_BUILT) is not None
+            or listening_event(self.conn, competition_id, EVENT_LISTENING_LISTENERS) is None
+            or deadline is None
+            or now >= deadline
+        ):
+            return
+        at = draw_at(manifest)
+        if at is not None and now < at:
+            return  # a round that draws its items: no block can be the draw's yet
+        try:
+            # the chain reads and the rendering run off the event loop; the database is
+            # read and written on it
+            draw_block = None
+            if at is not None:
+                # a round that draws its items waits for its draw block, fixed by the
+                # manifest alone (listening.py, step 2)
+                draw_block = await asyncio.to_thread(
+                    listening_stage.read_draw_block, self.chain, at
+                )
+                if draw_block is None:
+                    return
+            identities, census_block = await asyncio.to_thread(
+                listening_stage.read_identities, self.chain
+            )
+            decoder = FfmpegAudioDecoder(
+                self.cfg.listening_ffmpeg_path,
+                timeout=self.cfg.listening_decode_timeout_seconds,
+            )
+            # the mixes are made with the decoder the competition's measurement runtime
+            # commits to (the scoring worker's pinned ffmpeg), or not at all
+            await asyncio.to_thread(
+                listening_stage.require_committed_decoder,
+                self.scoring_client,
+                decoder,
+                manifest.dubbing.measure_runtime,
+            )
+            with pers.txn(self.conn):
+                job = listening_stage.prepare_plan(
+                    self.conn,
+                    competition_id,
+                    identities=identities,
+                    census_block=census_block,
+                    inputs_dir=self.inputs_dir,
+                    outputs_dir=self.outputs_dir,
+                    work_dir=self.cfg.work_dir,
+                    now=now,
+                    store=self.store,
+                    draw_block=draw_block,
+                )
+            if job is None:
+                return
+            built = await asyncio.to_thread(listening_stage.render_plan, job, decoder)
+            with pers.txn(self.conn):
+                recorded = listening_stage.record_plan(
+                    self.conn, competition_id, built, self.now()
+                )
+            if not recorded:
+                self.log.warning(
+                    "listening plan finished after the round's deadline: not recorded, the "
+                    "automatic order stands",
+                    extra=log_fields(competition_id=competition_id),
+                )
+                return
+        except Exception as exc:  # noqa: BLE001 - retried next tick; never halts scoring
+            self.log.error(
+                "listening plan could not be built; retrying",
+                extra=log_fields(
+                    competition_id=competition_id, error=f"{type(exc).__name__}: {exc}"[:400]
+                ),
+            )
+            return
+        if built is not None:
+            late = bool(built.get("scoring_closed_after_draw"))
+            self.m_listening_plans.labels(
+                draw="none" if "draw_block" not in built
+                else "scoring_closed_after_draw" if late else "drawn"
+            ).inc()
+            if late:
+                # said once: the plan is recorded once (a failed render is retried
+                # before anything is recorded, and says nothing)
+                self.log.warning(
+                    "scoring closed after the listening draw's instant: the draw was known "
+                    "while the last scores were made (the entries were closed); schedule "
+                    "end_time at least window_hours after the close of scoring "
+                    "(competition.listening_draw_min_scoring_hours)",
+                    extra=log_fields(
+                        competition_id=competition_id,
+                        draw_block=built["draw_block"],
+                        scoring_closed_at=built["scoring_closed_at"],
+                    ),
+                )
+            self.log.info(
+                "listening plan built",
+                extra=log_fields(
+                    competition_id=competition_id,
+                    plan_sha256=built["plan_sha256"],
+                    finalists=len(built["finalists"]),
+                ),
+            )
+
+    def register_listening_listeners(
+        self, competition_id: str, listeners: list[str], operator: str, now: datetime
+    ) -> list[str]:
+        """Name a listening round's listeners (control API)."""
+        with pers.txn(self.conn):
+            return listening_stage.register_listeners(
+                self.conn, competition_id, listeners, operator=operator, now=now
+            )
+
+    def register_listening_votes(
+        self, competition_id: str, votes: bytes, operator: str, now: datetime
+    ) -> dict[str, Any]:
+        """Take a listening round's one votes file (control API)."""
+        with pers.txn(self.conn):
+            return listening_stage.register_votes(
+                self.conn,
+                competition_id,
+                votes,
+                operator=operator,
+                work_dir=self.cfg.work_dir,
+                now=now,
             )
 
     def _release_idle_runner(
@@ -864,10 +1019,9 @@ class Orchestrator(BaseService):
         never completed without its public evidence bytes.
         """
         for comp in repo.list_competitions_in(self.conn, [Phase.AWAITING_END_TIME]):
-            deadline = comp.end_time
-            if comp.human_review_deadline is not None:
-                deadline = max(deadline, comp.human_review_deadline)
-            if now < deadline:
+            # the engine's own due time: with a listening round, nothing is published
+            # while the round takes votes
+            if now < completion_due(self.conn, comp):
                 continue
             manifest = repo.get_manifest(self.conn, comp.competition_id)
             if pers.is_halted(self.conn, comp.competition_id):
@@ -991,6 +1145,21 @@ class Orchestrator(BaseService):
                 (bundle.miner_output, self.outputs_dir),
             ):
                 add(ref.kind, ref.digest, ref.byte_size, pool)
+        # a listening round's plan, votes, mixes and records (none on any other track)
+        for kind, digest, size, path in listening_stage.public_files(
+            self.conn, competition_id, self.cfg.work_dir
+        ):
+            key = (kind.value, digest)
+            if key not in refs:
+                refs[key] = (
+                    ArtifactRef(
+                        digest=digest,
+                        kind=kind,
+                        byte_size=size,
+                        backend_key=backend_key(kind, digest),
+                    ),
+                    path,
+                )
         return list(refs.values())
 
     def _publish_due_competition_artifacts(
@@ -1009,7 +1178,11 @@ class Orchestrator(BaseService):
             (competition_id, pers.EVENT_COMPETITION_ARTIFACTS_PUBLISHED),
         ).fetchall():
             payload = json.loads(event["payload_json"] or "{}")
-            for kind in (ArtifactKind.CHALLENGE_INPUT, ArtifactKind.MINER_OUTPUT):
+            for kind in (
+                ArtifactKind.CHALLENGE_INPUT,
+                ArtifactKind.MINER_OUTPUT,
+                ArtifactKind.MANIFEST,
+            ):
                 published.update(
                     (kind.value, str(digest)) for digest in payload.get(kind.value, [])
                 )
@@ -1038,7 +1211,9 @@ class Orchestrator(BaseService):
                         raise RuntimeError(
                             f"{ref.kind.value} {ref.digest} is absent after upload"
                         )
-                newly[ref.kind.value].append(ref.digest)
+                # a listening round's documents add a ``manifest`` list; every other
+                # competition's payload keeps exactly its two lists
+                newly.setdefault(ref.kind.value, []).append(ref.digest)
         except Exception as exc:
             self._halt(
                 competition_id,
@@ -3323,6 +3498,17 @@ class Orchestrator(BaseService):
                 item_commitment=str(item_row["item_commitment"]),
             )
             stage = LifecycleStage.COMPETITION_SEALED
+        elif manifest.track == "dubbing":
+            repo.validate_evaluation_item_bindings(self.conn, competition_id)
+            reference_ref = self._reference_original_ref(item_row)
+            competition_item = CompetitionItemBinding(
+                item_index=int(item_row["item_index"]),
+                input_sha256=str(item_row["input_sha256"]),
+                reference_sha256=str(item_row["reference_sha256"]),
+                dubbing_language=manifest.dubbing.languages[int(item_row["item_index"])],
+                item_commitment=str(item_row["item_commitment"]),
+            )
+            stage = LifecycleStage.COMPETITION_SEALED
         bundle = build_bundle(
             challenge_id=item_row["challenge_id"],
             item_id=item_row["scoring_item_id"],
@@ -3646,6 +3832,9 @@ class Orchestrator(BaseService):
             raise KeyError(f"contender {contender_id} is not part of {competition_id}")
         if contender.is_calibration:
             raise ValueError("the calibration baseline cannot be rejected")
+        refusal = listening_stage.reject_refusal(self.conn, competition_id)
+        if refusal is not None:
+            raise ValueError(refusal)
         if contender.status not in ("ENROLLED", "ACCEPTED", "BUILT"):
             raise ValueError(
                 f"contender {contender_id} is {contender.status}; only ENROLLED, "
@@ -4291,6 +4480,35 @@ class Orchestrator(BaseService):
                     # The adapter holds its own non-cancellable writer worker to
                     # completion before propagating cancellation. Leave the claim
                     # open; a later stale request can only read/verify, never write.
+                    raise
+                except ChainViewStale as exc:
+                    # The signer refused before signing (a stale chain view), or
+                    # the write failed before anything was signed. No bytes exist,
+                    # so nothing can land: this is the one write failure that is
+                    # NOT ambiguous. Close the claim this call opened and skip the
+                    # receipt wait; leaving it open would make every later attempt
+                    # read-only until an operator released it by hand.
+                    with pers.txn(self.conn):
+                        pers.release_anchor_claim(
+                            self.conn,
+                            competition_id,
+                            operator="orchestrator",
+                            reason=(
+                                "nothing was signed or sent: "
+                                f"{getattr(exc, 'reason', 'refused')}"
+                            ),
+                            now=at,
+                        )
+                    self.m_anchors.labels(result="refused_no_write").inc()
+                    self.log.error(
+                        "competition anchor not written: the chain signer refused "
+                        "before signing; the claim is released and the anchor can "
+                        "be retried",
+                        extra=log_fields(
+                            competition_id=competition_id,
+                            error=f"{type(exc).__name__}: {exc}",
+                        ),
+                    )
                     raise
                 except Exception as exc:  # response loss may still mean LANDED
                     write_error = exc

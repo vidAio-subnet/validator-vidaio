@@ -86,6 +86,17 @@ class ReasonCode(StrEnum):
     # generative upscaling (vidaio/scoring/upscaling_generative.py)
     LOWRES_INCONSISTENT = "LOWRES_INCONSISTENT"
     COLOR_SHIFT_EXCEEDED = "COLOR_SHIFT_EXCEEDED"
+    # dubbing track: the entry's voice track before anything is measured
+    # (vidaio/scoring_worker/dubbing_pipeline.py)
+    VOICE_TRACK_UNDECODABLE = "VOICE_TRACK_UNDECODABLE"
+    VOICE_TRACK_EMPTY = "VOICE_TRACK_EMPTY"
+    VOICE_TRACK_TOO_LONG = "VOICE_TRACK_TOO_LONG"
+    VOICE_TRACK_NOT_FINITE = "VOICE_TRACK_NOT_FINITE"
+    #: not 48 kHz PCM in WAV (16-bit, 24-bit, 32-bit float) or FLAC, one or two channels
+    VOICE_TRACK_FORMAT = "VOICE_TRACK_FORMAT"
+    #: the measurement tool failed on the track twice while the same worker reproduced
+    #: the item's own original: an auditor who measures the track disputes it
+    VOICE_TRACK_UNMEASURABLE = "VOICE_TRACK_UNMEASURABLE"
 
 
 class ValidityViolation(BaseModel):

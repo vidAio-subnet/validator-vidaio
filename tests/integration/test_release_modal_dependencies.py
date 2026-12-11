@@ -98,3 +98,65 @@ def test_release_upscaling_smoke_media_pins_the_launch_floor() -> None:
         / release_dependencies.CPU_UPSCALING_SMOKE_FPS
         == release_dependencies.CPU_UPSCALING_SMOKE_DURATION_SECONDS
     )
+
+
+def test_release_check_fails_when_the_pinned_signer_seam_moves():
+    """The image build must go red if the chain signer the guard wraps changes shape."""
+
+    class Pinned:
+        def get_chain_head(self): ...
+        def get_chain_finalised_head(self): ...
+        def get_block_number(self, block_hash=None): ...
+        def get_block_hash(self, block_id=None): ...
+        def query(self, module, storage_function, params=None, block_hash=None): ...
+        def get_account_next_index(self, account_address): ...
+        def create_signed_extrinsic(self, call, keypair, era=None, nonce=None): ...
+
+    release_dependencies._verify_signing_seam(Pinned)
+
+    class NoNonce(Pinned):
+        def create_signed_extrinsic(self, call, keypair, era=None): ...
+
+    with pytest.raises(RuntimeError, match="create_signed_extrinsic lacks nonce"):
+        release_dependencies._verify_signing_seam(NoNonce)
+
+    class NoPoolIndex(Pinned):
+        get_account_next_index = None
+
+    with pytest.raises(RuntimeError, match="get_account_next_index is missing"):
+        release_dependencies._verify_signing_seam(NoPoolIndex)
+
+    class NoHashByNumber(Pinned):
+        get_block_hash = None
+
+    with pytest.raises(RuntimeError, match="get_block_hash is missing"):
+        release_dependencies._verify_signing_seam(NoHashByNumber)
+
+
+def test_release_check_fails_when_the_handshake_header_seam_moves():
+    """An image whose chain library cannot be sent a handshake header must not ship."""
+    import types
+
+    def library(source):
+        module = types.ModuleType("pinned_sync_substrate")
+        exec(compile(source, "pinned_sync_substrate.py", "exec"), module.__dict__)
+        return module
+
+    pinned = (
+        "def connect(uri, *, additional_headers=None, logger=None, max_size=None): ...\n"
+        "class SubstrateInterface:\n"
+        "    def connect(self, init=False):\n"
+        "        return connect(self.chain_endpoint, max_size=1)\n"
+    )
+    module = library(pinned)
+    release_dependencies._verify_handshake_header_seam(module, module.SubstrateInterface)
+
+    moved = library(pinned.replace("return connect(", "return self._dial("))
+    with pytest.raises(RuntimeError, match="no longer calls the module-level connect"):
+        release_dependencies._verify_handshake_header_seam(moved, moved.SubstrateInterface)
+
+    headerless = library(pinned.replace("additional_headers=None, ", ""))
+    with pytest.raises(RuntimeError, match="lacks additional_headers"):
+        release_dependencies._verify_handshake_header_seam(
+            headerless, headerless.SubstrateInterface
+        )

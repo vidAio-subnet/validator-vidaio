@@ -434,7 +434,11 @@ def create_public_app(
                 codes = await asyncio.to_thread(
                     public_results.read_failure_codes, orch.store, plan.packets_to_read
                 )
-                payload = public_results.assemble(plan, codes)
+                # a dubbing competition's listening round: its placed finalists first
+                places = await asyncio.to_thread(
+                    public_results.read_listening_places, orch.store, plan
+                )
+                payload = public_results.assemble(plan, codes, places)
             except Exception as exc:  # noqa: BLE001 - the view must still render
                 payload = {"results_unavailable": f"{type(exc).__name__}: {exc}"[:300]}
             results_cache[comp.competition_id] = (time.monotonic(), payload)

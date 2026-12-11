@@ -12,6 +12,12 @@ Run during the pre-marker image build (with ``--preload-media``) and again in th
 final container with both ``--require-runtime-manifest`` and
 ``--require-canonical-runtime``. It performs no chain RPCs and needs no wallet or
 object-store secret.
+
+The dubbing measurement runs in an environment of its own (a second interpreter, its
+hash-locked packages, its model files), which none of the probes above touches.
+``--require-dubbing-runtime`` adds the one check that does: the scoring worker, as this
+image configures it, has to be able to state its dubbing runtime commitment.
+``--dubbing-runtime-only`` runs that check alone, for the image build.
 """
 
 from __future__ import annotations
@@ -183,6 +189,42 @@ def _require_parameter(callable_: Any, name: str) -> None:
             "release SDK contract changed: "
             f"{getattr(callable_, '__qualname__', repr(callable_))} has no {name!r} "
             f"parameter (found {list(parameters)})"
+        )
+
+
+def _verify_signing_seam(substrate_class: Any) -> None:
+    """The signer and nonce reader the chain adapter's stale-view guard wraps.
+
+    Every writable chain socket replaces `create_signed_extrinsic` and
+    `get_account_next_index` on its substrate object, and reads both heads, their
+    timestamps and the account nonce through the methods checked here. A release
+    whose pinned library moved any of them must fail at image build, not refuse
+    to start (or sign unguarded) in production.
+    """
+    from vidaio.chain.signing_guard import signing_seam_problems
+
+    problems = signing_seam_problems(substrate_class)
+    if problems:
+        raise RuntimeError(
+            "release SDK contract changed: " + "; ".join(problems)
+        )
+
+
+def _verify_handshake_header_seam(module: Any, substrate_class: Any) -> None:
+    """The one place a websocket handshake header can be added to a chain socket.
+
+    The pinned chain library takes no handshake options. An endpoint that wants a
+    credential gets it through a wrapper around the module-level `connect` that
+    the sync substrate calls (vidaio/chain/endpoint_auth.py). The adapter refuses
+    to connect if that shape is gone; this fails the image build first, so a
+    release that cannot authenticate is never shipped.
+    """
+    from vidaio.chain.endpoint_auth import connect_seam_problems
+
+    problems = connect_seam_problems(module, substrate_class)
+    if problems:
+        raise RuntimeError(
+            "release SDK contract changed: " + "; ".join(problems)
         )
 
 
@@ -888,11 +930,61 @@ def _prove_cpu_upscaling_score_audit(
         }
 
 
+def _verify_dubbing_runtime() -> dict[str, Any]:
+    """The dubbing measurement environment, as the scoring worker of this image is
+    configured to use it (``scoring_worker.dubbing``: the release image sets it in its
+    environment).
+
+    Stating the runtime commitment is the check. It fails unless the measurement
+    interpreter answers and is of the Python line the tool's pins are for, every pinned
+    package is installed at its pinned version, every installed package is in the hash
+    lock at its installed version, every model file lies in the models folder with its
+    pinned hash, the tool's folder holds nothing but the tool, and the pinned ffmpeg
+    answers. No measurement is run: one run loads four models and needs 8 GB.
+    """
+    from vidaio.core import load_raw_config, section
+    from vidaio.scoring_worker import ScoringWorkerConfig
+    from vidaio.scoring_worker.service import dubbing_scoring
+
+    config = section(
+        load_raw_config(ROOT / "config" / "default.yaml"),
+        "scoring_worker",
+        ScoringWorkerConfig,
+    )
+    scoring = dubbing_scoring(config)
+    if scoring is None:
+        raise RuntimeError(
+            "the scoring worker's configuration names no dubbing measurement "
+            "environment (scoring_worker.dubbing.python and .models): this image "
+            "cannot score dubbing"
+        )
+    try:
+        commitment = scoring.runtime_commitment()
+        attestation = scoring.runtime_attestation()
+    except Exception as exc:  # noqa: BLE001 - one plain reason, whatever is missing
+        raise RuntimeError(
+            f"the dubbing measurement runtime cannot be identified: {exc}"
+        ) from exc
+    measure = attestation["measure"]
+    return {
+        "measure_runtime": commitment,
+        "schema": attestation["schema"],
+        "tool": measure["tool"]["version"],
+        "python": measure["python"]["version"],
+        "compute": measure["compute"],
+        "threads": measure["threads"]["count"],
+        "lock_content_sha256": measure["lock"]["content_sha256"],
+        "model_files": len(measure["model_files"]),
+        "decoder": attestation["decoder"].get("version"),
+    }
+
+
 def verify(
     *,
     preload_media: bool,
     require_runtime_manifest: bool = False,
     require_canonical_runtime: bool = False,
+    require_dubbing_runtime: bool = False,
 ) -> dict[str, Any]:
     launch_calibration = _verify_launch_calibration_contract()
     versions: dict[str, str] = {}
@@ -1012,6 +1104,10 @@ def verify(
         "ignore_decoding_errors",
     ):
         _require_parameter(storage_query_map, parameter)
+    _verify_signing_seam(SubstrateInterface)
+    import async_substrate_interface.sync_substrate as sync_substrate
+
+    _verify_handshake_header_seam(sync_substrate, SubstrateInterface)
     # Validators discover miners exclusively through the registered Axon IP/port.
     # The release image therefore has to support the one-shot advertisement
     # helper even though the miner serves vidaio's HTTP protocol rather than a
@@ -1131,8 +1227,15 @@ def verify(
             f"release runtime manifest is missing: {runtime_manifest_path}"
         )
 
+    dubbing_runtime = _verify_dubbing_runtime() if require_dubbing_runtime else None
+
     return {
         "status": "ok",
+        "dubbing_measure_runtime": (
+            dubbing_runtime["measure_runtime"] if dubbing_runtime is not None else None
+        ),
+        "dubbing_runtime": dubbing_runtime,
+        "dubbing_runtime_verified": dubbing_runtime is not None,
         "cpu_only_auditing": True,
         "cpu_upscaling_score_audit": cpu_upscaling_score_audit is not None,
         "cpu_upscaling_score_audit_proof": cpu_upscaling_score_audit,
@@ -1189,13 +1292,38 @@ def main() -> int:
             "runtime is canonical"
         ),
     )
+    parser.add_argument(
+        "--require-dubbing-runtime",
+        action="store_true",
+        help=(
+            "fail unless the scoring worker, as this image configures it, can state "
+            "its dubbing runtime commitment (the measurement environment, its "
+            "hash lock and the pinned model files)"
+        ),
+    )
+    parser.add_argument(
+        "--dubbing-runtime-only",
+        action="store_true",
+        help="run the dubbing runtime check alone and print the commitment",
+    )
     args = parser.parse_args()
+    if args.dubbing_runtime_only:
+        if args.preload_media or args.require_runtime_manifest or args.require_canonical_runtime:
+            parser.error("--dubbing-runtime-only runs alone")
+        print(
+            json.dumps(
+                {"status": "ok", "dubbing_runtime": _verify_dubbing_runtime()},
+                sort_keys=True,
+            )
+        )
+        return 0
     print(
         json.dumps(
             verify(
                 preload_media=args.preload_media,
                 require_runtime_manifest=args.require_runtime_manifest,
                 require_canonical_runtime=args.require_canonical_runtime,
+                require_dubbing_runtime=args.require_dubbing_runtime,
             ),
             sort_keys=True,
         )

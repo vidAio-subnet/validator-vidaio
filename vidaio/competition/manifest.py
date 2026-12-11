@@ -28,6 +28,9 @@ from pydantic import (
 )
 
 from vidaio.competition.config import CompetitionConfig
+from vidaio.competition.listening import MIN_LISTENERS_FLOOR, draw_instant
+from vidaio.scoring.dubbing_formula import AUDIT_MAX_FLIPS_CEILING, DubbingRules, audit_tolerances
+from vidaio.scoring.dubbing_item import WHISPER_LANGUAGES
 from vidaio.scoring.streaming import StreamingRules
 from vidaio.scoring.upscaling_faithful_formula import UPSCALING_FAITHFUL_FACTORS
 from vidaio.scoring.upscaling_generative_formula import UPSCALING_GENERATIVE_FACTORS
@@ -153,17 +156,31 @@ class ResultRules(BaseModel):
     #: = inserted frames (sum of N - 1 per item); faithful upscaling and streaming
     #: compression = output frames.
     speed_inserted_frames: int | None = Field(default=None, ge=1)
+    #: Dubbing only: the speed term's unit is a second of clip. The lengths of all
+    #: hidden clips added up, in seconds, takes the place of ``speed_inserted_frames``
+    #: (exactly one of the two is set), and ``speed_fast_spf`` / ``speed_slow_spf`` are
+    #: then seconds of run time per second of clip.
+    speed_clip_seconds: float | None = Field(default=None, ge=1, allow_inf_nan=False)
     #: Largest share of a contender's items that may score 0 (a failed gate, or nothing
     #: earned over the floor) while it keeps its rank. Above it the contender's ranking
     #: score is 0, below the anchored ``podium_min_score`` (required > 0 with this rule),
     #: so it holds no paid place. Absent = no such rule.
     max_failed_item_fraction: float | None = Field(default=None, ge=0, lt=1, allow_inf_nan=False)
 
-    _SPEED_FIELDS = ("speed_weight", "speed_fast_spf", "speed_slow_spf", "speed_inserted_frames")
+    _SPEED_FIELDS = ("speed_weight", "speed_fast_spf", "speed_slow_spf")
+    _SPEED_UNIT_FIELDS = ("speed_inserted_frames", "speed_clip_seconds")
 
     @property
     def has_speed_term(self) -> bool:
         return self.speed_weight is not None
+
+    @property
+    def speed_units(self) -> float | None:
+        """What the measured run time is divided by: produced frames, or seconds of
+        clip for dubbing. ``None`` without a speed term."""
+        if self.speed_clip_seconds is not None:
+            return self.speed_clip_seconds
+        return None if self.speed_inserted_frames is None else float(self.speed_inserted_frames)
 
     @model_validator(mode="after")
     def _ordered(self) -> "ResultRules":
@@ -173,6 +190,13 @@ class ResultRules(BaseModel):
         ):
             raise ValueError("podium_min_margin cannot exceed crown_margin")
         speed = [getattr(self, name) is not None for name in self._SPEED_FIELDS]
+        units = [getattr(self, name) is not None for name in self._SPEED_UNIT_FIELDS]
+        if all(units):
+            raise ValueError(
+                "the speed term has one unit: speed_inserted_frames or speed_clip_seconds, "
+                "not both"
+            )
+        speed.append(any(units))
         if any(speed) and not all(speed):
             raise ValueError(
                 "speed_weight, speed_fast_spf, speed_slow_spf and speed_inserted_frames "
@@ -210,6 +234,117 @@ class SandboxResources(BaseModel):
     batch_timeout_seconds: int = Field(ge=60, le=21600)
 
 
+class DubbingListening(BaseModel):
+    """The listening round of a dubbing competition (vidaio/competition/listening.py):
+    the order among the finalists comes from a few people listening, by a rule anyone can
+    run on the published votes. Every item is heard, unless ``items_per_language`` asks
+    for a draw.
+
+    The orchestrator builds the round's plan when scoring has closed (and, with a draw,
+    once its block is finalized), takes its votes until ``window_hours`` later (with a
+    draw, until ``end_time`` at the earliest), and the epoch evidence orders the paid
+    result by it (vidaio/competition/listening_round.py,
+    vidaio/competition/orchestrator/listening_stage.py,
+    economic_result.derive_competition_economics). A window longer than the
+    human-review window is refused at creation.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    #: How many entries are heard: the top ones by the automatic final score among
+    #: those that clear ``result_rules.podium_min_score``.
+    finalists: int = Field(ge=2, le=10)
+    #: What the listeners score, each from 1 to 5.
+    aspects: tuple[str, ...] = Field(min_length=1, max_length=8)
+    #: Listeners the round needs: listeners whose ballots are complete on every item.
+    #: With fewer the round is void and the automatic order among the finalists stands.
+    #: Never under three: below that a median is one listener's word.
+    min_listeners: int = Field(default=MIN_LISTENERS_FLOOR, ge=MIN_LISTENERS_FLOOR, le=50)
+    #: How long the votes are waited for once automatic scoring has closed.
+    window_hours: float = Field(gt=0, le=24 * 60, allow_inf_nan=False)
+    #: How many items per target language the listeners hear, drawn from a seed nobody
+    #: can choose: the hash of the first chain block at or after ``end_time`` less
+    #: ``window_hours``, an instant the manifest holds at or after ``finalization_time``
+    #: (listening.py, step 2). A language with this many items or fewer is heard whole.
+    #: Absent: every item is heard (and the key is absent from the canonical JSON, so a
+    #: manifest without a draw keeps its digest).
+    items_per_language: int | None = Field(default=None, ge=2, le=100)
+
+    @field_validator("aspects")
+    @classmethod
+    def _aspect_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError("listening aspects are named once each")
+        for name in value:
+            if re.fullmatch(r"[a-z][a-z0-9_]{1,23}", name) is None:
+                raise ValueError(f"{name!r} is not a listening aspect name (lowercase, 2 to 24)")
+        return value
+
+
+class DubbingCompetition(BaseModel):
+    """What a dubbing competition anchors beyond the common fields.
+
+    The track has no default rules: every limit an entry is held to is in ``rules``,
+    and the block is part of the digest anchored before enrollment. Contenders therefore
+    know before they enroll what is measured, against which limits, into which
+    languages, and with which measurement runtime.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    #: The rule set: aspects, their checks, the limits on the whole track
+    #: (vidaio/scoring/dubbing_formula.py).
+    rules: DubbingRules
+    #: The language each hidden item is dubbed into, by ``item_index``, as a code
+    #: Whisper large-v3 knows (the measurement reads every line with it). Public here;
+    #: every item's commitment binds its own entry of this list.
+    languages: tuple[str, ...] = Field(min_length=1)
+    #: The largest share of its own lines the ORIGINAL dialogue of an item may fail under
+    #: ``rules``. Rules the actors themselves fail are wrong rules: an item whose
+    #: original fails more is refused when it is ingested, before anything is anchored
+    #: (vidaio/scoring_worker/dubbing_ingest.py). Stated here so that the bar the rules
+    #: were held to is part of what a contender can read.
+    original_max_failed_share: float = Field(ge=0, lt=1, allow_inf_nan=False)
+    #: Lines the script marks as wordless (a scream, a laugh): when true, the validator
+    #: keeps the actor's own sound there in the finished mix and an entry is expected to
+    #: stay silent on them (vidaio/scoring/dubbing_mix.py). What an entry that is not
+    #: silent there scores is, like everything else, a matter of ``rules``.
+    keep_original_nonverbal: bool = True
+    #: Commitment to the measurement runtime every score of this competition is made
+    #: with: the tool's files, the model hashes, the precision, the thread count and the
+    #: fixed environment (vidaio/scoring_worker/dubbing_runtime.py). A worker whose own
+    #: runtime differs refuses to score.
+    measure_runtime: str = Field(pattern=_SHA256_HEX)
+    #: How far an auditor's value may lie from a packet's, per value: line values by
+    #: name, the two track measures as ``track.<name>``. Empty: every value has to be
+    #: equal, which is what two different CPUs gave. A competition states a tolerance
+    #: only with a measured difference behind it; it is room for the validator as much
+    #: as for the auditor.
+    audit_tolerances: dict[str, float] = Field(default_factory=dict)
+    #: With a stated tolerance, a pass or fail may differ between a packet and an
+    #: auditor where a value lies within its tolerance of the limit. A packet with more
+    #: such verdicts than this is disputed; one with fewer is reported, never clean.
+    audit_max_flips: int = Field(default=0, ge=0, le=AUDIT_MAX_FLIPS_CEILING)
+    #: The listening round that decides the order among the finalists; absent: none.
+    listening: DubbingListening | None = None
+
+    @field_validator("languages")
+    @classmethod
+    def _language_codes(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for language in value:
+            if language not in WHISPER_LANGUAGES:
+                raise ValueError(
+                    f"{language!r} is not a language code Whisper large-v3 knows"
+                )
+        return value
+
+    @field_validator("audit_tolerances")
+    @classmethod
+    def _known_tolerances(cls, value: dict[str, float]) -> dict[str, float]:
+        audit_tolerances(value)
+        return dict(sorted(value.items()))
+
+
 class EvaluationBatchSizeBounds(BaseModel):
     """Items per sandbox batch (comp-01: 1-5)."""
 
@@ -230,7 +365,9 @@ class CompetitionManifest(BaseModel):
 
     manifest_schema_version: Literal[2] = 2
     competition_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{2,63}$")
-    track: Literal["compression", "upscaling", "removal", "interpolation"] = "compression"
+    track: Literal["compression", "upscaling", "removal", "interpolation", "dubbing"] = (
+        "compression"
+    )
 
     # Lifecycle times (all timezone-aware; normalized to UTC on validation):
     #   start_time           SCHEDULED -> ENROLLING (gated on no other running)
@@ -294,6 +431,9 @@ class CompetitionManifest(BaseModel):
     result_rules: ResultRules | None = None
     #: Optional per-competition sandbox compute envelope (omitted when absent).
     sandbox_resources: SandboxResources | None = None
+    #: Dubbing only: the rule set, the items' languages and the measurement runtime.
+    #: Absent on every other track and omitted from the canonical JSON then.
+    dubbing: DubbingCompetition | None = None
 
     @field_validator("start_time", "enrollment_deadline", "finalization_time", "end_time")
     @classmethod
@@ -381,9 +521,43 @@ class CompetitionManifest(BaseModel):
             raise ValueError(
                 f"generative upscaling scores the factors {list(UPSCALING_GENERATIVE_FACTORS)} only"
             )
+        if (self.track == "dubbing") != (self.dubbing is not None):
+            raise ValueError("the dubbing block is set exactly when the track is \"dubbing\"")
+        if self.dubbing is not None and len(self.dubbing.languages) != len(
+            self.evaluation_item_commitments or ()
+        ):
+            raise ValueError(
+                "a dubbing manifest names one language per precommitted evaluation item"
+            )
+        if self.dubbing is not None and self.dubbing.listening is not None:
+            if self.result_rules is not None and self.result_rules.podium_min_margin is not None:
+                # finalists are those that clear the floor, and the round has no baseline
+                # run to measure a relative margin against
+                raise ValueError(
+                    "a listening round takes its finalists by the absolute floor "
+                    "(result_rules.podium_min_score), not by podium_min_margin"
+                )
+            listening = self.dubbing.listening
+            if listening.items_per_language is not None and (
+                draw_instant(self.end_time, listening.window_hours) < self.finalization_time
+            ):
+                # the draw's block has to come after the entries are closed: with
+                # end_time less window_hours before finalization_time a miner could
+                # still change its entry knowing which items are heard
+                raise ValueError(
+                    "a listening draw is fixed by the first block at or after end_time less "
+                    "window_hours, and that instant has to be at or after finalization_time "
+                    "(when entries are closed): move end_time later or shorten window_hours"
+                )
+        if (
+            self.result_rules is not None
+            and self.result_rules.speed_clip_seconds is not None
+            and self.track != "dubbing"
+        ):
+            raise ValueError("speed_clip_seconds is the dubbing track's speed unit only")
         if self.result_rules is not None and self.result_rules.has_speed_term:
             if not (
-                self.track == "interpolation"
+                self.track in ("interpolation", "dubbing")
                 or self.upscaling_scoring in ("faithful", "generative")
                 or self.compression_scoring == "streaming"
             ):
@@ -391,12 +565,20 @@ class CompetitionManifest(BaseModel):
                     "the speed term is defined for the interpolation track, faithful and "
                     "generative upscaling and streaming compression only"
                 )
+            if self.track == "dubbing" and self.result_rules.speed_clip_seconds is None:
+                raise ValueError(
+                    "a dubbing speed term is priced per second of clip: set "
+                    "speed_clip_seconds, not speed_inserted_frames"
+                )
             if self.sandbox_resources is None:
                 raise ValueError(
                     "the speed term requires anchored sandbox_resources (every contender "
                     "must be timed on the same envelope; a failed batch counts its timeout)"
                 )
-        if self.track in ("removal", "interpolation") and not self.evaluation_item_commitments:
+        if (
+            self.track in ("removal", "interpolation", "dubbing")
+            and not self.evaluation_item_commitments
+        ):
             # The clean reference of a removal / interpolation item is sealed until
             # completion; only the precommitted input/reference pairs make the result
             # auditable.
@@ -425,6 +607,7 @@ class CompetitionManifest(BaseModel):
             "upscaling_scoring",
             "compression_scoring",
             "streaming_rules",
+            "dubbing",
         ):
             if payload[field] is None:
                 del payload[field]
@@ -438,6 +621,10 @@ class CompetitionManifest(BaseModel):
             payload["result_rules"] = {
                 key: value for key, value in payload["result_rules"].items() if key in carried
             }
+        listening = (payload.get("dubbing") or {}).get("listening")
+        if listening is not None and listening["items_per_language"] is None:
+            # a round that hears every item keeps the bytes it had before draws existed
+            del listening["items_per_language"]
         return json.dumps(
             payload,
             sort_keys=True,
@@ -507,3 +694,46 @@ def validate_against_config(manifest: CompetitionManifest, cfg: CompetitionConfi
             f"minimum_alpha_stake {manifest.minimum_alpha_stake} below "
             f"floor {cfg.minimum_alpha_stake_min}"
         )
+    if manifest.track == "dubbing" and not cfg.dubbing_enabled:
+        raise ManifestBoundsError(
+            "the dubbing track is switched off (competition.dubbing_enabled): it is "
+            "turned on only once its listening round's paid path has been reviewed and "
+            "the real measurement tool has run on the code that will score"
+        )
+    problem = listening_draw_schedule_problem(manifest, cfg)
+    if problem is not None:
+        raise ManifestBoundsError(problem)
+    listening = None if manifest.dubbing is None else manifest.dubbing.listening
+    if listening is not None and listening.window_hours > cfg.human_review_window_hours:
+        # the round closes inside the human-review window the lifecycle waits for
+        # anyway: it never moves a competition's completion, its running slot or the
+        # payout window that follows from it
+        raise ManifestBoundsError(
+            f"dubbing.listening.window_hours {listening.window_hours} is longer than the "
+            f"human-review window ({cfg.human_review_window_hours} h)"
+        )
+
+
+def listening_draw_schedule_problem(
+    manifest: CompetitionManifest, cfg: CompetitionConfig
+) -> str | None:
+    """Why a dubbing listening round that draws its items leaves too little time to
+    score before its draw (``competition.listening_draw_min_scoring_hours``), or
+    ``None``. The draw's block is the first at or after ``end_time`` less
+    ``window_hours``, a fixed instant; a scoring that closes after it has run its last
+    part with the draw known. Refusing such a schedule at creation keeps the instant
+    fixed (keying it to the close of scoring would let the operator choose it)."""
+    listening = None if manifest.dubbing is None else manifest.dubbing.listening
+    hours = float(cfg.listening_draw_min_scoring_hours)
+    if listening is None or listening.items_per_language is None or hours <= 0:
+        return None
+    instant = draw_instant(manifest.end_time, listening.window_hours)
+    available = (instant - manifest.finalization_time).total_seconds() / 3600
+    if available >= hours:
+        return None
+    return (
+        f"the listening draw's instant (end_time less window_hours, {instant.isoformat()}) is "
+        f"{available:g} h after finalization_time; competition.listening_draw_min_scoring_hours "
+        f"asks for {hours:g} h to build and score every entry before the draw is known: move "
+        "end_time later or shorten window_hours"
+    )

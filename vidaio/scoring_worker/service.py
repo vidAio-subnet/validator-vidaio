@@ -135,6 +135,17 @@ from vidaio.scoring.upscaling_generative_formula import (
     UPSCALING_GENERATIVE_FACTORS,
     score_upscaling_generative,
 )
+from vidaio.scoring_worker.dubbing_backend import (
+    DubbingMeasureSettings,
+    SubprocessDubbingBackend,
+)
+from vidaio.scoring_worker.dubbing_pipeline import (
+    DubbingScoring,
+    FfmpegAudioDecoder,
+    RequestBudget,
+    score_dubbing_request,
+    use_request_budget,
+)
 from vidaio.scoring_worker.interpolation_backend import (
     CpuInterpolationBackend,
     InterpolationCancelled,
@@ -154,6 +165,7 @@ from vidaio.scoring import (
     TRACK_UPSCALING,
     TRACK_REMOVAL,
     TRACK_INTERPOLATION,
+    TRACK_DUBBING,
     GateContext,
     MediaInfo,
     PerceptualCheckBackend,
@@ -236,7 +248,7 @@ from vidaio.scoring_worker.runtime_identity import (
 from vidaio.services.base import BaseService
 from vidaio.services.protocol import ScoreRequest, ScoreResponse
 
-_TRACKS = (TRACK_COMPRESSION, TRACK_UPSCALING, TRACK_REMOVAL, TRACK_INTERPOLATION)
+_TRACKS = (TRACK_COMPRESSION, TRACK_UPSCALING, TRACK_REMOVAL, TRACK_INTERPOLATION, TRACK_DUBBING)
 
 # Bump whenever scoring semantics change without a ScoringConfig field changing.
 # v2: VMAF model-delta pair moved from pristine-reference to miner-input basis.
@@ -285,12 +297,42 @@ class ScoringBackends:
     #: Streaming compression packet measurement (vidaio/scoring_worker/streaming_backend.py),
     #: used for compression requests with ``params["scoring"] == "streaming"``; None = 501.
     streaming: StreamingPacketBackend | None = None
+    #: Dubbing: the measurement tool and the voice-track decoder
+    #: (vidaio/scoring_worker/dubbing_pipeline.py); None = track not configured (501).
+    #: Its runtime has a commitment of its own and is in neither ``versions`` nor
+    #: ``runtime_attestation``, so no other track's identity depends on it.
+    dubbing: DubbingScoring | None = None
     #: Stamped into every packet (probed once at composition time, spec §08).
     versions: Mapping[str, str] = field(default_factory=dict)
     #: Complete executable-runtime preimage for the ``versions["runtime"]``
     #: commitment. Real scorer/auditor compositions populate it; injected fake
     #: test backends intentionally use the deterministic development identity.
     runtime_attestation: Mapping[str, Any] | None = None
+
+
+def dubbing_scoring(config: ScoringWorkerConfig) -> DubbingScoring | None:
+    """The dubbing pipeline's two parts as this worker's config names them (section
+    ``scoring_worker.dubbing``), or ``None`` when the section is absent. The worker and
+    the operator's dubbing commands both build it here, so an item is measured at ingest
+    under the very runtime, and with the very time limits, it will be scored under."""
+    if config.dubbing is None:
+        return None
+    return DubbingScoring(
+        measure=SubprocessDubbingBackend(
+            DubbingMeasureSettings(
+                python=config.dubbing.python,
+                models=config.dubbing.models,
+                threads=config.dubbing.threads,
+                timeout_seconds=config.dubbing.timeout_seconds,
+                timeout_base_seconds=config.dubbing.timeout_base_seconds,
+                timeout_per_line=config.dubbing.timeout_per_line,
+                timeout_per_clip_second=config.dubbing.timeout_per_clip_second,
+            )
+        ),
+        decoder=FfmpegAudioDecoder(config.ffmpeg_path, timeout=config.subprocess_timeout),
+        request_base_seconds=config.dubbing.request_base_seconds,
+        ingest_original_max_share=config.dubbing.ingest_original_max_share,
+    )
 
 
 def real_backends(
@@ -358,6 +400,20 @@ def real_backends(
     if runtime_attestation["release"].get("marker_verified") is True:
         require_canonical_release_runtime(runtime_attestation)
     versions["runtime"] = runtime_backend_stamp(runtime_attestation)
+    dubbing = dubbing_scoring(config)
+    if dubbing is not None:
+        try:
+            # Identify the measurement runtime now (it hashes the model files once), so
+            # the first request and the first health check do not wait for it. A tool
+            # that cannot be identified leaves the other tracks as they are: dubbing
+            # requests then get a typed 501.
+            dubbing.runtime_commitment()
+        except Exception as exc:  # noqa: BLE001 - reported, never fatal to the worker
+            _LOG.warning(
+                "the dubbing measurement runtime cannot be identified; dubbing requests "
+                "will be refused",
+                extra=log_fields(detail=str(exc)[:400]),
+            )
     return ScoringBackends(
         probe=FfprobeBackend(config.ffprobe_path, timeout=config.subprocess_timeout),
         vmaf_primary=primary,
@@ -374,6 +430,7 @@ def real_backends(
         ),
         versions=versions,
         runtime_attestation=runtime_attestation,
+        dubbing=dubbing,
     )
 
 
@@ -624,6 +681,19 @@ def _score_in_dir(
     scorer_version: str,
     lease: ScratchLease,
 ) -> ItemScore:
+    if request.track == TRACK_DUBBING:
+        # Sound, not picture: its own pipeline from the snapshots on (nothing below
+        # applies to it, and nothing in it touches another track).
+        return score_dubbing_request(
+            request,
+            scoring=backends.dubbing,
+            scoring_config=scoring_config,
+            backend_versions=backends.versions,
+            tmp=tmp,
+            snapshot=snapshot,
+            scorer_version=scorer_version,
+            lease=lease,
+        )
     # Every path below is a private snapshot path — never a caller-named one.
     reference_path = snapshot.reference.path
     output_path = snapshot.output.path
@@ -1671,6 +1741,19 @@ def _file_size(path: str) -> int:
         return 0
 
 
+def _dubbing_runtime_health(dubbing: DubbingScoring) -> dict[str, Any]:
+    """The dubbing measurement runtime of this worker, for /healthz: its commitment and,
+    when the backend can state it, the full preimage. A tool that cannot be identified
+    is reported as such; it never fails the health check of the other tracks."""
+    try:
+        return {
+            "digest": dubbing.runtime_commitment(),
+            "attestation": dubbing.runtime_attestation(),
+        }
+    except Exception as exc:  # noqa: BLE001 - health reports, it does not raise
+        return {"error": str(exc)[:300]}
+
+
 # --- metrics -------------------------------------------------------------------------
 
 
@@ -1910,17 +1993,24 @@ def create_app(
         """
         loop = asyncio.get_running_loop()
         scope = MediaProcessScope()
+        # Dubbing only: the request's budget follows the clip's length, which is known
+        # once the item has been read on the scoring thread. It starts at the worker's
+        # one budget; every other track keeps exactly that (dubbing_budget is None).
+        dubbing_budget = (
+            RequestBudget(config.request_timeout) if request.track == TRACK_DUBBING else None
+        )
 
         def _score_on_thread() -> ItemScore:
-            return _score_sync(
-                request,
-                config,
-                scoring_cfg,
-                _backends_for_thread(),
-                scorer_version,
-                scope,
-                scratch_budget,
-            )
+            with use_request_budget(dubbing_budget):
+                return _score_sync(
+                    request,
+                    config,
+                    scoring_cfg,
+                    _backends_for_thread(),
+                    scorer_version,
+                    scope,
+                    scratch_budget,
+                )
 
         try:
             future = loop.run_in_executor(
@@ -1938,6 +2028,8 @@ def create_app(
 
         future.add_done_callback(_release)
         try:
+            if dubbing_budget is not None:
+                return await dubbing_budget.wait(future)
             return await asyncio.wait_for(
                 asyncio.shield(future), timeout=config.request_timeout
             )
@@ -2019,24 +2111,27 @@ def create_app(
                 healthy = False
             checks[name] = healthy
             ok = ok and healthy
-        return JSONResponse(
-            {
-                "service": ScoringWorker.name,
-                "status": "ok" if ok else "degraded",
-                "checks": checks,
-                # Published so a caller can align its ScoreRequest.scorer_version
-                # (or its audit bundle) with the scorer that will actually run,
-                # instead of discovering the mismatch as a 409 per request.
-                "scorer_version": scorer_version,
-                # Full preimage for the runtime stamp in every measured packet.
-                # It contains only public release/tool identity, never secrets.
-                "runtime_commitment": {
-                    "digest": runtime_commitment_digest(runtime_attestation),
-                    "attestation": runtime_attestation,
-                },
+        body: dict[str, Any] = {
+            "service": ScoringWorker.name,
+            "status": "ok" if ok else "degraded",
+            "checks": checks,
+            # Published so a caller can align its ScoreRequest.scorer_version
+            # (or its audit bundle) with the scorer that will actually run,
+            # instead of discovering the mismatch as a 409 per request.
+            "scorer_version": scorer_version,
+            # Full preimage for the runtime stamp in every measured packet.
+            # It contains only public release/tool identity, never secrets.
+            "runtime_commitment": {
+                "digest": runtime_commitment_digest(runtime_attestation),
+                "attestation": runtime_attestation,
             },
-            status_code=200 if ok else 503,
-        )
+        }
+        if backends.dubbing is not None:
+            # Only on a worker that scores dubbing: the measurement runtime a dubbing
+            # manifest has to anchor (``dubbing.measure_runtime``) for this worker to
+            # score it. Absent everywhere else, so no other body changes.
+            body["dubbing_runtime"] = _dubbing_runtime_health(backends.dubbing)
+        return JSONResponse(body, status_code=200 if ok else 503)
 
     return app
 

@@ -67,7 +67,9 @@ PROTOCOL_TRACKS: frozenset[str] = frozenset(TRACK_RULES)
 #: object-removal track.  Competition payouts follow the committed competition result,
 #: never the inference track pools, so a competition ref's committed track is checked
 #: against this set (and against its competition's own track) instead.
-COMPETITION_TRACKS: frozenset[str] = PROTOCOL_TRACKS | frozenset({"removal", "interpolation"})
+COMPETITION_TRACKS: frozenset[str] = PROTOCOL_TRACKS | frozenset(
+    {"removal", "interpolation", "dubbing"}
+)
 GIT_SHA1_HEX_PATTERN = r"^[0-9a-f]{40}$"
 
 #: Bump on ANY change to the EpochLog canonical-JSON shape (it changes every
@@ -490,6 +492,9 @@ class CompetitionAuditItem(BaseModel):
     #: Frame interpolation: output frames per input frame interval (bound by the item
     #: commitment). Omitted from canonical bytes when absent, like ``mask_stream_index``.
     frame_factor: Literal[2] | None = None
+    #: Dubbing: the language the item is dubbed into (bound by the item commitment and
+    #: listed in the anchored manifest). Omitted from canonical bytes when absent.
+    dubbing_language: str | None = Field(default=None, min_length=2, max_length=64)
 
     def _canonical_obj(self) -> dict[str, Any]:
         obj: dict[str, Any] = {
@@ -508,6 +513,8 @@ class CompetitionAuditItem(BaseModel):
             obj["mask_stream_index"] = self.mask_stream_index
         if self.frame_factor is not None:
             obj["frame_factor"] = self.frame_factor
+        if self.dubbing_language is not None:
+            obj["dubbing_language"] = self.dubbing_language
         return obj
 
 
@@ -654,12 +661,23 @@ class CompetitionRulesInput(BaseModel):
     speed_fast_spf: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     speed_slow_spf: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     speed_inserted_frames: int | None = Field(default=None, ge=1)
+    # Dubbing: the speed term's unit is a second of clip (the hidden clips' lengths
+    # added up), in place of ``speed_inserted_frames``. Same omission rule.
+    speed_clip_seconds: float | None = Field(default=None, ge=1, allow_inf_nan=False)
     # Failed-item limit (generative upscaling, competition 006). Same omission rule.
     max_failed_item_fraction: float | None = Field(default=None, ge=0, lt=1, allow_inf_nan=False)
 
     @property
     def has_speed_term(self) -> bool:
         return self.speed_weight is not None
+
+    @property
+    def speed_units(self) -> float | None:
+        """What the measured run time is divided by: produced frames, or seconds of
+        clip for dubbing. ``None`` without a speed term."""
+        if self.speed_clip_seconds is not None:
+            return self.speed_clip_seconds
+        return None if self.speed_inserted_frames is None else float(self.speed_inserted_frames)
 
     @model_validator(mode="after")
     def _ordered(self) -> "CompetitionRulesInput":
@@ -676,13 +694,20 @@ class CompetitionRulesInput(BaseModel):
             except ValueError as exc:
                 raise EpochLogInvalid(str(exc)) from exc
         speed = [getattr(self, name) is not None for name in self._SPEED_FIELDS]
+        units = [getattr(self, name) is not None for name in self._SPEED_UNIT_FIELDS]
+        if all(units):
+            raise EpochLogInvalid(
+                "the speed term has one unit: speed_inserted_frames or speed_clip_seconds"
+            )
+        speed.append(any(units))
         if any(speed) and not all(speed):
             raise EpochLogInvalid("the speed term fields are set together or not at all")
         if all(speed) and not self.speed_fast_spf < self.speed_slow_spf:
             raise EpochLogInvalid("speed_fast_spf must be below speed_slow_spf")
         return self
 
-    _SPEED_FIELDS = ("speed_weight", "speed_fast_spf", "speed_slow_spf", "speed_inserted_frames")
+    _SPEED_FIELDS = ("speed_weight", "speed_fast_spf", "speed_slow_spf")
+    _SPEED_UNIT_FIELDS = ("speed_inserted_frames", "speed_clip_seconds")
 
     _POLICY_FIELDS = (
         "crown_competition_share",
@@ -700,10 +725,92 @@ class CompetitionRulesInput(BaseModel):
             "podium_min_margin": self.podium_min_margin,
             "podium_min_score": self.podium_min_score,
         }
-        for name in self._POLICY_FIELDS + self._SPEED_FIELDS + ("max_failed_item_fraction",):
+        for name in (
+            self._POLICY_FIELDS
+            + self._SPEED_FIELDS
+            + self._SPEED_UNIT_FIELDS
+            + ("max_failed_item_fraction",)
+        ):
             value = getattr(self, name)
             if value is not None:
                 obj[name] = list(value) if isinstance(value, tuple) else value
+        return obj
+
+
+LISTENING_OUTCOMES = (
+    "votes",
+    "too_few_listeners",
+    "no_votes",
+    "not_needed",
+    "no_plan",
+    "identities_unproven",
+)
+
+
+class CompetitionListeningInput(BaseModel):
+    """The listening round of a competition whose manifest carries one (dubbing).
+
+    The plan and the votes file are bound by digest and size; both are published with
+    the result, and the auditor recomputes the finalists (from the plan's candidates and
+    the packets), the podium and the places from them with the same functions. Absent
+    from the canonical bytes of every competition without a round.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    #: the manifest's finalist seats and the counting listeners a round needs
+    finalists: int = Field(ge=2, le=10)
+    min_listeners: int = Field(ge=3, le=50)
+    #: the manifest's draw: how many items per language the listeners hear (None: every
+    #: item; absent from the canonical bytes then, so a round without a draw keeps them).
+    #: The manifest takes 2 to 100; the binding to it is held by the evidence and the
+    #: auditor, as for the seats and the listeners
+    items_per_language: int | None = Field(default=None, ge=1, le=100)
+    #: the plan (None: no plan was made before the round's deadline)
+    plan_digest: str | None = Field(default=None, pattern=SHA256_HEX_PATTERN)
+    plan_bytes: int | None = Field(default=None, gt=0)
+    #: the registered votes file (None: none was registered)
+    votes_digest: str | None = Field(default=None, pattern=SHA256_HEX_PATTERN)
+    votes_bytes: int | None = Field(default=None, gt=0)
+    #: ``identities_unproven``: the plan lists a registered contender of the result as
+    #: unregistered or under another uid, which nothing can check: the round is void
+    outcome: Literal[
+        "votes", "too_few_listeners", "no_votes", "not_needed", "no_plan", "identities_unproven"
+    ]
+
+    @model_validator(mode="after")
+    def _together(self) -> "CompetitionListeningInput":
+        if (self.plan_digest is None) != (self.plan_bytes is None):
+            raise EpochLogInvalid("the listening plan's digest and size go together")
+        if (self.votes_digest is None) != (self.votes_bytes is None):
+            raise EpochLogInvalid("the listening votes' digest and size go together")
+        if self.plan_digest is None:
+            if self.votes_digest is not None or self.outcome != "no_plan":
+                raise EpochLogInvalid("without a plan there are no votes and no round")
+        elif self.outcome == "no_plan":
+            raise EpochLogInvalid("a round with a plan has an outcome of its plan")
+        elif self.votes_digest is None and self.outcome not in (
+            "no_votes",
+            "not_needed",
+            "identities_unproven",
+        ):
+            raise EpochLogInvalid("a round without votes cannot be decided by votes")
+        elif self.votes_digest is not None and self.outcome == "no_votes":
+            raise EpochLogInvalid("a round with registered votes is not without votes")
+        return self
+
+    def _canonical_obj(self) -> dict[str, Any]:
+        obj: dict[str, Any] = {
+            "finalists": self.finalists,
+            "min_listeners": self.min_listeners,
+            "plan_digest": self.plan_digest,
+            "plan_bytes": self.plan_bytes,
+            "votes_digest": self.votes_digest,
+            "votes_bytes": self.votes_bytes,
+            "outcome": self.outcome,
+        }
+        if self.items_per_language is not None:
+            obj["items_per_language"] = self.items_per_language
         return obj
 
 
@@ -719,7 +826,7 @@ class CompetitionInput(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     competition_id: str = Field(min_length=1)
-    track: Literal["compression", "upscaling", "removal", "interpolation"]
+    track: Literal["compression", "upscaling", "removal", "interpolation", "dubbing"]
     cycle: int = Field(ge=1)
     completed_at: datetime
     applied_at: datetime
@@ -751,6 +858,9 @@ class CompetitionInput(BaseModel):
     rules: CompetitionRulesInput | None = None
     items: tuple[CompetitionAuditItem, ...] = Field(min_length=1)
     subjects: tuple[CompetitionAuditSubject, ...] = Field(min_length=1)
+    #: The listening round (dubbing, a manifest with a listening block); None elsewhere,
+    #: and then absent from the canonical bytes.
+    listening: CompetitionListeningInput | None = None
 
     @model_validator(mode="after")
     def _complete_subject_set(self) -> "CompetitionInput":
@@ -963,16 +1073,57 @@ class CompetitionInput(BaseModel):
                         f"interpolation competition item {expected_index} carries upscaling "
                         "factor/geometry or a mask stream"
                     )
+        elif self.track == "dubbing":
+            for expected_index, item in enumerate(self.items):
+                if item.item_index != expected_index:
+                    raise EpochLogInvalid(
+                        "dubbing competition audit items must cover ordered indices "
+                        f"0..N-1; expected {expected_index}, got {item.item_index}"
+                    )
+                if (
+                    item.input_sha256 is None
+                    or item.reference_sha256 is None
+                    or item.dubbing_language is None
+                    or item.item_commitment is None
+                ):
+                    raise EpochLogInvalid(
+                        f"dubbing competition item {expected_index} lacks its "
+                        "bundles/language commitment preimage"
+                    )
+                if item.input_sha256 == item.reference_sha256:
+                    raise EpochLogInvalid(
+                        f"dubbing competition item {expected_index} aliases "
+                        "the served and the scoring bundle"
+                    )
+                if (
+                    item.upscale_factor is not None
+                    or item.target_width is not None
+                    or item.target_height is not None
+                    or item.mask_stream_index is not None
+                    or item.frame_factor is not None
+                ):
+                    raise EpochLogInvalid(
+                        f"dubbing competition item {expected_index} carries upscaling "
+                        "factor/geometry, a mask stream or a frame factor"
+                    )
         elif any(item.mask_stream_index is not None for item in self.items):
             raise EpochLogInvalid("only removal competition items carry a mask stream")
         elif any(item.frame_factor is not None for item in self.items):
             raise EpochLogInvalid("only interpolation competition items carry a frame factor")
+        if self.track != "dubbing" and any(
+            item.dubbing_language is not None for item in self.items
+        ):
+            raise EpochLogInvalid("only dubbing competition items carry a language")
+        if self.listening is not None and self.track != "dubbing":
+            raise EpochLogInvalid("only a dubbing competition carries a listening round")
         return self
 
     def _canonical_obj(self) -> dict[str, Any]:
         obj = self._canonical_core()
         if self.rules is not None:
             obj["rules"] = self.rules._canonical_obj()
+        if self.listening is not None:
+            obj["listening"] = self.listening._canonical_obj()
         return obj
 
     def _canonical_core(self) -> dict[str, Any]:
@@ -1407,6 +1558,12 @@ def _contender_obj(contender: ContenderResult) -> dict[str, Any]:
         "hotkey": contender.hotkey,
         "uid": contender.uid,
         "score": contender.score,
+        # Omitted when absent: a result without a listening round keeps its bytes.
+        **(
+            {}
+            if contender.listening_place is None
+            else {"listening_place": contender.listening_place}
+        ),
     }
 
 
@@ -1471,6 +1628,7 @@ def _competition_from_obj(value: dict[str, Any] | None) -> CompetitionResult | N
                 hotkey=contender["hotkey"],
                 uid=int(contender["uid"]),
                 score=float(contender["score"]),
+                listening_place=_optional_int(contender.get("listening_place")),
             )
             for contender in value.get("contenders", [])
         ),
@@ -2449,6 +2607,7 @@ class EpochLog(BaseModel):
                         item_commitment=item.get("item_commitment"),
                         mask_stream_index=item.get("mask_stream_index"),
                         frame_factor=item.get("frame_factor"),
+                        dubbing_language=item.get("dubbing_language"),
                     )
                     for item in competition_input_obj.get("items", [])
                 ),
@@ -2482,6 +2641,12 @@ class EpochLog(BaseModel):
                         ),
                     )
                     for subject in competition_input_obj.get("subjects", [])
+                ),
+                # a dubbing competition's listening round; absent everywhere else
+                listening=(
+                    None
+                    if competition_input_obj.get("listening") is None
+                    else CompetitionListeningInput(**competition_input_obj["listening"])
                 ),
             )
         )
